@@ -624,16 +624,13 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 	oh := Parse(complexExpr)
 	start := time.Date(2026, 5, 18, 0, 0, 0, 0, time.UTC)
 	fixedTime := time.Date(2026, 5, 18, 10, 0, 0, 0, time.UTC)
-	iterations := 10000
 	fourHours := 4 * time.Hour
-	// Base workload sizes; each step is repeated until it runs for benchTarget.
-	const benchScale = 10
 
 	// 1. Benchmark IsOpen (Rolling 100k calls). The timeline of successive
 	// timestamps is built once up-front so that the per-iteration time.Add cost is
 	// not part of the measured region — the timing reflects IsOpen itself over a
 	// rolling set of inputs rather than Go's (comparatively expensive) time.Add.
-	rollingCount := iterations * 10 * benchScale
+	rollingCount := 100000
 	timeline := make([]time.Time, rollingCount)
 	for i := 0; i < rollingCount; i++ {
 		timeline[i] = start.Add(time.Duration(i) * time.Minute)
@@ -645,7 +642,7 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 	fmt.Printf("1. IsOpen (100k rolling calls):            %4d ms (%.5f us/op, %.1f B/op)\n", dur1.Milliseconds(), float64(dur1.Nanoseconds())/float64(total1)/1000.0, alloc1)
 
 	// 2. Benchmark IsOpen (Pure 1M calls with fixed timestamp)
-	dur2, bytes2, total2 := benchMeasure(1_000_000*benchScale, benchTarget, func(i int) {
+	dur2, bytes2, total2 := benchMeasure(1_000_000, benchTarget, func(i int) {
 		_ = oh.IsOpen(fixedTime)
 	})
 	alloc2 := float64(bytes2) / float64(total2)
@@ -658,7 +655,7 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 		hourTimeline[i] = start.Add(time.Duration(i) * time.Hour)
 	}
 
-	queryBase := iterations * benchScale
+	queryBase := 10000
 
 	// 3. Benchmark GetTimeToOpen / TimeToOpen (10k calls)
 	dur3, bytes3, total3 := benchMeasure(queryBase, benchTarget, func(i int) {
@@ -696,7 +693,7 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 	fmt.Printf("7. NextDate (%dk calls):                   %4d ms (%.5f us/op, %.1f B/op)\n", total7/1000, dur7.Milliseconds(), float64(dur7.Nanoseconds())/float64(total7)/1000.0, alloc7)
 
 	// 8. Benchmark Parse (Cached 1k calls)
-	dur8, bytes8, total8 := benchMeasure(1000*benchScale, benchTarget, func(i int) {
+	dur8, bytes8, total8 := benchMeasure(10000, benchTarget, func(i int) {
 		_ = Parse(complexExpr)
 	})
 	alloc8 := float64(bytes8) / float64(total8)
@@ -704,20 +701,24 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 
 	// 9. Benchmark JSON Deserialization (1k calls)
 	jsonData := []byte(`"` + complexExpr + `"`)
-	dur9, bytes9, total9 := benchMeasure(1000*benchScale, benchTarget, func(i int) {
+	dur9, bytes9, total9 := benchMeasure(10000, benchTarget, func(i int) {
 		_, _ = DecodeJSON(jsonData)
 	})
 	alloc9 := float64(bytes9) / float64(total9)
 	fmt.Printf("9. JSON Deserialize (%dk calls):           %4d ms (%.5f us/op, %.1f B/op)\n", total9/1000, dur9.Milliseconds(), float64(dur9.Nanoseconds())/float64(total9)/1000.0, alloc9)
 
-	// 10. Simulation Stress Test (unique locations)
-	dur10, bytes10, total10 := benchMeasure(5000*benchScale, benchTarget, func(i int) {
-		hStart := 8 + (i%60)/60
-		mStart := (i % 60)
-		hEnd := 17 + (i%60)/60
-		mEnd := (i % 60)
-		expr := fmt.Sprintf("Mo-Fr %02d:%02d-%02d:%02d", hStart, mStart, hEnd, mEnd)
-		_ = Parse(expr)
+	// 10. Simulation Stress Test (5,000 unique objects): precomputed distinct
+	// expressions parsed through the uncached parser.
+	stressPool := make([]string, 5000)
+	for i := range stressPool {
+		hStart := 6 + (i % 12)
+		mStart := (i / 12) % 60
+		hEnd := 18 + (i/720)%5
+		mEnd := (i / 3600) % 60
+		stressPool[i] = fmt.Sprintf("Mo-Fr %02d:%02d-%02d:%02d", hStart, mStart, hEnd, mEnd)
+	}
+	dur10, bytes10, total10 := benchMeasure(5000, benchTarget, func(i int) {
+		_ = ParseUncached(stressPool[i])
 	})
 	alloc10 := float64(bytes10) / float64(total10)
 	fmt.Printf("10. Stress Test (%d unique objects):      %4d ms (%.4f ms/obj, %.1f B/obj)\n", total10, dur10.Milliseconds(), float64(dur10.Nanoseconds())/float64(total10)/1000000.0, alloc10)
