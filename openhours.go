@@ -39,7 +39,7 @@ var (
 	zeroDuration    time.Duration
 	weekdayToDayIdx = [7]int{6, 0, 1, 2, 3, 4, 5} // Sunday (0) -> 6, Monday (1) -> 0, ...
 
-	emptyOH      = &OpeningHours{expression: "", windows: nil, plainText: true}
+	emptyOH      = &OpeningHours{expression: "", windows: nil}
 	alwaysOpenOH = makeAlwaysOpenOH()
 
 	// l1Cache is a small, lock-free one-slot cache of the most recently resolved
@@ -96,15 +96,15 @@ func hashString(s string) uint64 {
 }
 
 type parseSlot struct {
-	expr string
-	oh   *OpeningHours
+	expr  string
+	oh    *OpeningHours
+	plain bool
 }
 
 func makeAlwaysOpenOH() *OpeningHours {
 	oh := &OpeningHours{
 		expression: "24/7",
 		windows:    []TimeWindow{{Start: 0, End: minutesPerWeek}},
-		plainText:  true,
 	}
 	for i := range oh.bitmask {
 		oh.bitmask[i] = ^uint64(0)
@@ -122,35 +122,25 @@ type TimeWindow struct {
 // OpeningHours is an immutable, interval-math based evaluator for OSM opening_hours expressions.
 // It supports overnight shifts, off/closed overrides, 24/7, open-ended ranges, and multi-interval rules.
 type OpeningHours struct {
-	expression string
 	windows    []TimeWindow
-	bitmask    [158]uint64
-	// winBase is a precomputed search accelerator for the (sorted, disjoint)
-	// windows slice: winBase[w] is the number of windows whose End is <= w*64,
-	// i.e. a lower bound on findFirstWindowStartingAtOrAfter(t) for every
-	// t in [w*64, w*64+63]. It turns the branchy binary search into one table
-	// load plus at most a couple of comparisons. It is derived data only:
-	// it is never consulted for the query result, only to skip windows that
-	// provably cannot be the answer.
-	winBase [158]uint8
-	// plainText reports whether expression contains no JSON escape-triggering
-	// bytes (no backslash and no control character). It lets DecodeJSON skip
-	// the escape scan when a cached expression already matches the raw JSON
-	// bytes, which implies the bytes need no unescaping.
-	plainText bool
+	expression string
+	// hasTable reports whether trans holds a valid per-minute transition table
+	// (i.e. the schedule is neither empty nor open 24/7).
+	hasTable bool
+	bitmask  [158]uint64
+	// trans maps each week minute to its state and the minutes until the next
+	// state change: high bit set = open, low 15 bits = delta (1..10079).
+	// Embedded to avoid a dependent pointer load on every query. It is immutable
+	// once published.
+	trans [minutesPerWeek]uint16
 }
 
 // Parse parses an OSM opening_hours expression string and returns an *OpeningHours instance.
 // If the expression is invalid or empty, it returns a safe instance with empty schedule (IsOpen = false).
 // Identical expressions are interned to conserve memory.
 func Parse(expression string) *OpeningHours {
-	if expression == "" {
-		return emptyOH
-	}
-	if expression == "24/7" {
-		return alwaysOpenOH
-	}
-
+	// The empty and "24/7" singletons are resolved in parseSlow; keeping them
+	// out of the hot path avoids two string compares on every cached lookup.
 	slot := l1Cache.Load()
 	if slot != nil {
 		if unsafe.StringData(slot.expr) == unsafe.StringData(expression) && len(slot.expr) == len(expression) {
@@ -181,7 +171,7 @@ func parseSlow(expression string, cslot *atomic.Pointer[parseSlot]) *OpeningHour
 	cached, ok := internPool[expression]
 	internMu.RUnlock()
 	if ok {
-		ps := &parseSlot{expression, cached}
+		ps := &parseSlot{expression, cached, isPlainJSON(expression)}
 		cslot.Store(ps)
 		l1Cache.Store(ps)
 		return cached
@@ -192,7 +182,7 @@ func parseSlow(expression string, cslot *atomic.Pointer[parseSlot]) *OpeningHour
 	internMu.Lock()
 	defer internMu.Unlock()
 	if cached, ok := internPool[expression]; ok {
-		ps := &parseSlot{expression, cached}
+		ps := &parseSlot{expression, cached, isPlainJSON(expression)}
 		cslot.Store(ps)
 		l1Cache.Store(ps)
 		return cached
@@ -232,16 +222,61 @@ func parseSlow(expression string, cslot *atomic.Pointer[parseSlot]) *OpeningHour
 			expression: expression,
 			windows:    windows,
 			bitmask:    bm,
-			winBase:    bakeWinBase(windows),
-			plainText:  isPlainJSON(expression),
 		}
+		oh.hasTable = buildTransitionTable(&oh.trans, windows)
 	}
 
 	internPool[expression] = oh
-	ps := &parseSlot{expression, oh}
+	ps := &parseSlot{expression, oh, isPlainJSON(expression)}
 	cslot.Store(ps)
 	l1Cache.Store(ps)
 	return oh
+}
+
+// buildTransitionTable precomputes, for every minute of the week, whether it
+// is open and how many minutes remain until the next open/close transition.
+// windows must be sorted, disjoint and non-overlapping; a leading window that
+// starts at 0 joins a trailing window ending at 10080 into one cyclic run.
+func buildTransitionTable(tbl *[minutesPerWeek]uint16, windows []TimeWindow) bool {
+	n := len(windows)
+	if n == 0 || (n == 1 && windows[0].Start == 0 && windows[0].End == minutesPerWeek) {
+		return false
+	}
+	wrap := n > 1 && windows[0].Start == 0 && windows[n-1].End == minutesPerWeek
+	const openBit = uint16(1) << 15
+
+	// Open runs: remaining minutes until the run closes.
+	for i, w := range windows {
+		end := w.End
+		if wrap && i == n-1 {
+			end = minutesPerWeek + windows[0].End
+		}
+		base := uint16(end)
+		for m := w.Start; m < w.End; m++ {
+			tbl[m] = openBit | (base - uint16(m))
+		}
+	}
+
+	// Closed gaps: minutes until the next run opens.
+	for i := 0; i < n; i++ {
+		gapStart := windows[i].End
+		gapEnd := minutesPerWeek
+		nextOpen := windows[0].Start + minutesPerWeek
+		if i+1 < n {
+			gapEnd = windows[i+1].Start
+			nextOpen = windows[i+1].Start
+		}
+		base := uint16(nextOpen)
+		for m := gapStart; m < gapEnd; m++ {
+			tbl[m] = base - uint16(m)
+		}
+	}
+	// Leading closed minutes before the first window wrap to that window.
+	base := uint16(windows[0].Start)
+	for m := 0; m < windows[0].Start; m++ {
+		tbl[m] = base - uint16(m)
+	}
+	return true
 }
 
 func bakeBitmask(windows []TimeWindow) [158]uint64 {
@@ -275,21 +310,6 @@ func bakeBitmask(windows []TimeWindow) [158]uint64 {
 		}
 	}
 	return bm
-}
-
-// bakeWinBase builds the window-search accelerator described on OpeningHours.winBase.
-// windows must be sorted by Start (and therefore by End, since they are disjoint).
-func bakeWinBase(windows []TimeWindow) [158]uint8 {
-	var base [158]uint8
-	j := 0
-	for w := 0; w < len(base); w++ {
-		lim := w << 6
-		for j < len(windows) && windows[j].End <= lim {
-			j++
-		}
-		base[w] = uint8(j)
-	}
-	return base
 }
 
 // isPlainJSON reports whether s contains neither a backslash nor a control
@@ -329,6 +349,14 @@ func (oh *OpeningHours) Windows() []TimeWindow {
 	return slices.Clone(oh.windows)
 }
 
+// hasOpenMinute reports whether the week minute (0..10079) is inside the
+// bitmask. The index is invariant-bounded (week minutes are always in range),
+// so the raw load avoids the array bounds check on the hottest path.
+func (oh *OpeningHours) hasOpenMinute(wm uint) bool {
+	word := *(*uint64)(unsafe.Add(unsafe.Pointer(&oh.bitmask), (wm>>6)<<3))
+	return word&(uint64(1)<<(wm&63)) != 0
+}
+
 // IsOpen returns true if the specified time is within opening hours.
 func (oh *OpeningHours) IsOpen(t time.Time) bool {
 	// No empty-window guard: an empty schedule has an all-zero bitmask, so the
@@ -337,28 +365,48 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 		return false
 	}
 	tt := (*timeRepr)(unsafe.Pointer(&t))
-	var weekMin int
 	if tt.loc == nil || tt.loc == time.UTC {
-		var unixSec int64
-		if tt.wall&hasMonotonic != 0 {
-			unixSec = int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
-		} else {
-			unixSec = tt.ext + internalToUnix
-		}
-		if unixSec >= 0 {
-			// Unsigned division by the constant 60 lowers to a single
-			// multiply-shift with no sign correction, unlike the signed form.
-			weekMin = int((uint64(unixSec)/60 + 4320) % minutesPerWeek)
-		} else {
-			weekMin = int((unixSec/60 + 4320) % minutesPerWeek)
-			if weekMin < 0 {
-				weekMin += minutesPerWeek
+		if tt.wall&hasMonotonic == 0 {
+			// Go's internal epoch (year 1) aligns with the week, so the
+			// internal seconds alone carry the weekday: no unix offset or
+			// +4320 correction is needed.
+			if ext := tt.ext; ext >= 0 {
+				return oh.hasOpenMinute(uint((uint64(ext) / 60) % minutesPerWeek))
+			} else {
+				return oh.isOpenNegative(ext)
 			}
 		}
-	} else {
-		weekMin = timeToWeekMinuteNonUTC(t)
+		return oh.isOpenMonotonic(t)
 	}
-	return (oh.bitmask[uint(weekMin)>>6] & (uint64(1) << (uint(weekMin) & 63))) != 0
+	return oh.isOpenNonUTC(t)
+}
+
+//go:noinline
+func (oh *OpeningHours) isOpenNonUTC(t time.Time) bool {
+	return oh.hasOpenMinute(uint(timeToWeekMinuteNonUTC(t)))
+}
+
+//go:noinline
+func (oh *OpeningHours) isOpenMonotonic(t time.Time) bool {
+	tt := (*timeRepr)(unsafe.Pointer(&t))
+	unixSec := int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
+	if unixSec >= 0 {
+		return oh.hasOpenMinute(uint((uint64(unixSec)/60 + 4320) % minutesPerWeek))
+	}
+	weekMin := int((unixSec/60 + 4320) % minutesPerWeek)
+	if weekMin < 0 {
+		weekMin += minutesPerWeek
+	}
+	return oh.hasOpenMinute(uint(weekMin))
+}
+
+// isOpenNegative handles pre-year-1 UTC instants on the cold path.
+func (oh *OpeningHours) isOpenNegative(ext int64) bool {
+	weekMin := int((ext / 60) % minutesPerWeek)
+	if weekMin < 0 {
+		weekMin += minutesPerWeek
+	}
+	return oh.hasOpenMinute(uint(weekMin))
 }
 
 func timeToWeekMinuteNonUTC(t time.Time) int {
@@ -375,26 +423,23 @@ func (oh *OpeningHours) Match(t time.Time) bool {
 // GetCurrentShiftEnd returns the end time of the current open shift if open at t,
 // or nil if currently closed, or nil if open 24/7 (infinite open).
 func (oh *OpeningHours) GetCurrentShiftEnd(t time.Time) *time.Time {
-	if oh == nil || len(oh.windows) == 0 {
-		return nil
-	}
-	if len(oh.windows) == 1 && oh.windows[0].Start == 0 && oh.windows[0].End == minutesPerWeek {
+	// hasTable is false for both the empty and always-open schedules, both of
+	// which have no finite shift end.
+	if oh == nil || !oh.hasTable {
 		return nil
 	}
 
 	min, subMinute := getWeekMinute(t)
-	idx := oh.findFirstWindowStartingAtOrAfter(min)
-	if idx >= len(oh.windows) || oh.windows[idx].Start > min {
+	e := oh.transition(min)
+	if e&openMinuteBit == 0 {
 		return nil
 	}
-
-	w := oh.windows[idx]
-	diffMin := w.End - min
-	if idx == len(oh.windows)-1 && w.End == minutesPerWeek && oh.windows[0].Start == 0 {
-		diffMin = (minutesPerWeek - min) + oh.windows[0].End
+	diffMin := int(e &^ openMinuteBit)
+	dur := time.Duration(diffMin)*time.Minute - subMinute
+	if nt, ok := addWholeSeconds(t, dur); ok {
+		return &nt
 	}
-
-	res := addDuration(t, time.Duration(diffMin)*time.Minute-subMinute)
+	res := addDurationSlow(t, dur)
 	return &res
 }
 
@@ -419,29 +464,22 @@ func (oh *OpeningHours) TimeToOpen(from time.Time) (time.Duration, bool) {
 }
 
 func (oh *OpeningHours) getTimeToOpen(from time.Time) (time.Duration, bool) {
-	if oh == nil || len(oh.windows) == 0 {
+	if oh == nil {
 		return 0, false
 	}
-	if len(oh.windows) == 1 && oh.windows[0].Start == 0 && oh.windows[0].End == minutesPerWeek {
+	if !oh.hasTable {
+		if len(oh.windows) == 0 {
+			return 0, false
+		}
 		return 0, true
 	}
 
 	t, subMinute := getWeekMinute(from)
-	// winBase turns the window search into one table load plus at most a couple
-	// of comparisons; on every schedule measured this beats a per-minute query
-	// table (which added a second dependent load and a lazily-published
-	// pointer), so the search is the whole hot path.
-	idx := oh.findFirstWindowStartingAtOrAfter(t)
-	if idx < len(oh.windows) {
-		w := oh.windows[idx]
-		if w.Start <= t {
-			return 0, true
-		}
-		d := time.Duration(w.Start-t)*time.Minute - subMinute
-		return d, true
+	e := oh.transition(t)
+	if e&openMinuteBit != 0 {
+		return 0, true
 	}
-	d := time.Duration((minutesPerWeek-t)+oh.windows[0].Start)*time.Minute - subMinute
-	return d, true
+	return time.Duration(e)*time.Minute - subMinute, true
 }
 
 // GetTimeToOpenForDuration returns the wait duration from `from` until an opening window
@@ -466,7 +504,10 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 }
 
 func (oh *OpeningHours) getTimeToOpenForDuration(from time.Time, duration time.Duration) (time.Duration, bool) {
-	if oh == nil || len(oh.windows) == 0 {
+	if oh == nil {
+		return 0, false
+	}
+	if !oh.hasTable && len(oh.windows) == 0 {
 		return 0, false
 	}
 	if duration <= 0 {
@@ -475,53 +516,52 @@ func (oh *OpeningHours) getTimeToOpenForDuration(from time.Time, duration time.D
 	if duration > time.Duration(minutesPerWeek)*time.Minute {
 		return 0, false
 	}
-	if len(oh.windows) == 1 && oh.windows[0].Start == 0 && oh.windows[0].End == minutesPerWeek {
+	if !oh.hasTable {
 		return 0, true
 	}
 
 	t, subMinute := getWeekMinute(from)
 	reqMin := int((duration + time.Minute - 1) / time.Minute)
-	startIdx := oh.findFirstWindowStartingAtOrAfter(t)
-
-	// Check windows in current week starting from t
-	for i := startIdx; i < len(oh.windows); i++ {
-		w := oh.windows[i]
-		effectiveEnd := w.End
-		if i == len(oh.windows)-1 && w.End == minutesPerWeek && oh.windows[0].Start == 0 {
-			effectiveEnd = minutesPerWeek + oh.windows[0].End
+	cur := t
+	elapsed := 0
+	if e := oh.transition(t); e&openMinuteBit != 0 {
+		rem := int(e &^ openMinuteBit)
+		if time.Duration(rem)*time.Minute-subMinute >= duration {
+			return 0, true
 		}
-
-		if t >= w.Start {
-			remDur := time.Duration(effectiveEnd-t)*time.Minute - subMinute
-			if remDur >= duration {
-				return 0, true
-			}
-		} else {
-			if effectiveEnd-w.Start >= reqMin {
-				d := time.Duration(w.Start-t)*time.Minute - subMinute
-				return d, true
-			}
+		cur = t + rem
+		if cur >= minutesPerWeek {
+			cur -= minutesPerWeek
 		}
+		elapsed = rem
 	}
 
-	// Wrap around to next week. Windows after startIdx already had their total
-	// duration validated in the first loop above (future-start branch checks
-	// effectiveEnd-w.Start >= reqMin), so only windows [0..startIdx] need to be
-	// re-tested here — notably the currently-open window at startIdx, whose total
-	// length was not validated when only its remaining time was short.
-	for i := 0; i <= startIdx && i < len(oh.windows); i++ {
-		w := oh.windows[i]
-		effectiveEnd := w.End
-		if i == len(oh.windows)-1 && w.End == minutesPerWeek && oh.windows[0].Start == 0 {
-			effectiveEnd = minutesPerWeek + oh.windows[0].End
+	// Jump from transition to transition through the table until one full week
+	// has been traversed. The first long-enough run gives the earliest start.
+	for elapsed < minutesPerWeek {
+		startDelta := int(oh.transition(cur))
+		if startDelta == 0 {
+			return 0, false
 		}
-
-		if effectiveEnd-w.Start >= reqMin {
-			d := time.Duration((minutesPerWeek-t)+w.Start)*time.Minute - subMinute
-			return d, true
+		start := cur + startDelta
+		if start >= minutesPerWeek {
+			start -= minutesPerWeek
+		}
+		oe := oh.transition(start)
+		runLen := int(oe &^ openMinuteBit)
+		if runLen >= reqMin {
+			waitMin := start - t
+			if waitMin <= 0 {
+				waitMin += minutesPerWeek
+			}
+			return time.Duration(waitMin)*time.Minute - subMinute, true
+		}
+		elapsed += startDelta + runLen
+		cur = start + runLen
+		if cur >= minutesPerWeek {
+			cur -= minutesPerWeek
 		}
 	}
-
 	return 0, false
 }
 
@@ -545,73 +585,56 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 	if d == 0 {
 		return from, true
 	}
-	return addDuration(from, d), true
+	if nt, ok := addWholeSeconds(from, d); ok {
+		return nt, true
+	}
+	return addDurationSlow(from, d), true
 }
 
 // NextDur returns whether currently open, and the duration until state changes (shift ends or opens).
 func (oh *OpeningHours) NextDur(t time.Time) (bool, time.Duration) {
-	if oh == nil || len(oh.windows) == 0 {
+	if oh == nil {
 		return false, 0
 	}
-	if len(oh.windows) == 1 && oh.windows[0].Start == 0 && oh.windows[0].End == minutesPerWeek {
+	if !oh.hasTable {
+		if len(oh.windows) == 0 {
+			return false, 0
+		}
 		return true, time.Duration(minutesPerWeek) * time.Minute
 	}
 
 	min, subMinute := getWeekMinute(t)
-	// See getTimeToOpen: winBase makes the search cheap enough that a
-	// per-minute query table is a net loss.
-	idx := oh.findFirstWindowStartingAtOrAfter(min)
-	if idx < len(oh.windows) {
-		w := oh.windows[idx]
-		if w.Start <= min {
-			// Currently open
-			diffMin := w.End - min
-			if idx == len(oh.windows)-1 && w.End == minutesPerWeek && oh.windows[0].Start == 0 {
-				diffMin = (minutesPerWeek - min) + oh.windows[0].End
-			}
-			dur := time.Duration(diffMin)*time.Minute - subMinute
-			return true, dur
-		}
-		// Currently closed, opens at w.Start
-		dur := time.Duration(w.Start-min)*time.Minute - subMinute
-		return false, dur
-	}
-
-	// Currently closed, opens at windows[0].Start next week
-	dur := time.Duration((minutesPerWeek-min)+oh.windows[0].Start)*time.Minute - subMinute
-	return false, dur
+	e := oh.transition(min)
+	dur := time.Duration(e&^openMinuteBit)*time.Minute - subMinute
+	return e&openMinuteBit != 0, dur
 }
 
 // NextDate returns whether currently open, and the time when the status changes.
 func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
+	if oh == nil {
+		return false, t
+	}
+	if oh.hasTable {
+		min, subMinute := getWeekMinute(t)
+		e := oh.transition(min)
+		dur := time.Duration(e&^openMinuteBit)*time.Minute - subMinute
+		if nt, ok := addWholeSeconds(t, dur); ok {
+			return e&openMinuteBit != 0, nt
+		}
+		return e&openMinuteBit != 0, addDurationSlow(t, dur)
+	}
 	isOpen, dur := oh.NextDur(t)
-	return isOpen, addDuration(t, dur)
+	if nt, ok := addWholeSeconds(t, dur); ok {
+		return isOpen, nt
+	}
+	return isOpen, addDurationSlow(t, dur)
 }
 
-func (oh *OpeningHours) findFirstWindowStartingAtOrAfter(t int) int {
-	windows := oh.windows
-	n := len(windows)
-	if n == 0 {
-		return 0
-	}
-	// winBase gives a lower bound on the answer for the whole 64-minute word
-	// containing t, so the scan below only re-examines the few windows whose
-	// End actually falls inside (or just after) that word.
-	word := t >> 6
-	if uint(word) >= uint(len(oh.winBase)) {
-		if t < 0 {
-			word = 0
-		} else {
-			word = len(oh.winBase) - 1
-		}
-	}
-	i := int(oh.winBase[word])
-	for ; i < n; i++ {
-		if windows[i].End > t {
-			return i
-		}
-	}
-	return n
+const openMinuteBit = uint16(1) << 15
+
+// transition returns the precomputed table entry for week minute t.
+func (oh *OpeningHours) transition(t int) uint16 {
+	return *(*uint16)(unsafe.Add(unsafe.Pointer(&oh.trans), uintptr(t)<<1))
 }
 
 // MarshalJSON serializes OpeningHours as a JSON string with its expression.
@@ -635,9 +658,11 @@ func (oh *OpeningHours) UnmarshalJSON(data []byte) error {
 	p := Parse(expr)
 	oh.expression = p.expression
 	oh.windows = p.windows
+	oh.hasTable = p.hasTable
 	oh.bitmask = p.bitmask
-	oh.winBase = p.winBase
-	oh.plainText = p.plainText
+	if p.hasTable {
+		oh.trans = p.trans
+	}
 	return nil
 }
 
@@ -656,8 +681,43 @@ func DecodeJSON(data []byte) (*OpeningHours, error) {
 		// escape-free expression, so unescaping is provably a no-op and the
 		// decode result is exactly that cached expression. Checking the cache
 		// first therefore skips the escape scan on the hot repeated-decode path.
-		if slot := l1Cache.Load(); slot != nil && slot.oh.plainText && stringEqualsBytes(slot.expr, inner) {
-			return slot.oh, nil
+		if slot := l1Cache.Load(); slot != nil && slot.plain {
+			s := slot.expr
+			n := len(s)
+			if n == len(inner) {
+				if n < 64 {
+					equal := true
+					if n >= 8 {
+						sp := unsafe.Pointer(unsafe.StringData(s))
+						bp := unsafe.Pointer(unsafe.SliceData(inner))
+						i := 0
+						for ; i+8 <= n; i += 8 {
+							if *(*uint64)(unsafe.Add(sp, i)) != *(*uint64)(unsafe.Add(bp, i)) {
+								equal = false
+								break
+							}
+						}
+						if equal && i < n {
+							off := n - 8
+							if *(*uint64)(unsafe.Add(sp, off)) != *(*uint64)(unsafe.Add(bp, off)) {
+								equal = false
+							}
+						}
+					} else {
+						for i := 0; i < n; i++ {
+							if s[i] != inner[i] {
+								equal = false
+								break
+							}
+						}
+					}
+					if equal {
+						return slot.oh, nil
+					}
+				} else if stringEqualsBytes(s, inner) {
+					return slot.oh, nil
+				}
+			}
 		}
 		if !hasJSONEscape(inner) {
 			return Parse(string(inner)), nil
@@ -850,6 +910,36 @@ func decodeHex4(b []byte) (rune, bool) {
 // stdlib's Add pays on every NextDate/When result. Instants that carry a
 // monotonic clock reading are rare here and take the addDurationMono path.
 func addDuration(t time.Time, d time.Duration) time.Time {
+	if nt, ok := addWholeSeconds(t, d); ok {
+		return nt
+	}
+	return addDurationSlow(t, d)
+}
+
+// addWholeSeconds handles the common non-monotonic, whole-second instant and
+// whole-second duration case in place, changing only the ext seconds field.
+// It saturates on overflow exactly like time's addSec. It is small enough to
+// inline into NextDate/WhenTime so the hot path pays no call.
+func addWholeSeconds(t time.Time, d time.Duration) (time.Time, bool) {
+	tt := (*timeRepr)(unsafe.Pointer(&t))
+	if tt.wall != 0 || d%1e9 != 0 {
+		return t, false
+	}
+	dsec := int64(d / 1e9)
+	sum := tt.ext + dsec
+	if (sum > tt.ext) == (dsec > 0) {
+		tt.ext = sum
+	} else if dsec > 0 {
+		tt.ext = 1<<63 - 1
+	} else {
+		tt.ext = -(1<<63 - 1)
+	}
+	return t, true
+}
+
+// addDurationSlow handles monotonic instants and sub-second wall/duration
+// combinations. It reproduces time.Time.Add bit-for-bit.
+func addDurationSlow(t time.Time, d time.Duration) time.Time {
 	tt := (*timeRepr)(unsafe.Pointer(&t))
 	if tt.wall&hasMonotonic != 0 {
 		return addDurationMono(t, d)
@@ -926,28 +1016,50 @@ func addDurOverflow(ext, d int64) int64 {
 // which the compiler lowers to a single multiply-shift without sign fix-ups.
 func getWeekMinute(dt time.Time) (int, time.Duration) {
 	tt := (*timeRepr)(unsafe.Pointer(&dt))
-	if tt.loc == nil || tt.loc == time.UTC {
-		var unixSec, nsec int64
-		if tt.wall&hasMonotonic != 0 {
-			nsec = int64(tt.wall & nsecMask)
-			unixSec = int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
-		} else {
-			nsec = int64(tt.wall)
-			unixSec = tt.ext + internalToUnix
-		}
-		if unixSec >= 0 {
-			u := uint64(unixSec)
+	if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+		ext := tt.ext
+		if ext >= 0 {
+			u := uint64(ext)
 			q := u / 60
-			return int((q + 4320) % minutesPerWeek), time.Duration(u-q*60)*time.Second + time.Duration(nsec)
+			return int(q % minutesPerWeek), time.Duration(u-q*60)*time.Second + time.Duration(tt.wall)
 		}
-		q := unixSec / 60
-		weekMin := int((q + 4320) % minutesPerWeek)
-		if weekMin < 0 {
-			weekMin += minutesPerWeek
-		}
-		return weekMin, time.Duration(unixSec-q*60)*time.Second + time.Duration(nsec)
+		return getWeekMinuteNegative(ext, int64(tt.wall))
 	}
-	return getWeekMinuteNonUTC(dt)
+	return getWeekMinuteSlow(dt)
+}
+
+// getWeekMinuteSlow handles monotonic, pre-year-1 and non-UTC instants.
+func getWeekMinuteSlow(dt time.Time) (int, time.Duration) {
+	tt := (*timeRepr)(unsafe.Pointer(&dt))
+	if tt.loc != nil && tt.loc != time.UTC {
+		return getWeekMinuteNonUTC(dt)
+	}
+	nsec := int64(tt.wall & nsecMask)
+	unixSec := int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
+	if unixSec >= 0 {
+		u := uint64(unixSec)
+		q := u / 60
+		return int((q + 4320) % minutesPerWeek), time.Duration(u-q*60)*time.Second + time.Duration(nsec)
+	}
+	return getWeekMinuteNegativeUnix(unixSec, nsec)
+}
+
+func getWeekMinuteNegative(ext, nsec int64) (int, time.Duration) {
+	q := ext / 60
+	weekMin := int(q % minutesPerWeek)
+	if weekMin < 0 {
+		weekMin += minutesPerWeek
+	}
+	return weekMin, time.Duration(ext-q*60)*time.Second + time.Duration(nsec)
+}
+
+func getWeekMinuteNegativeUnix(unixSec, nsec int64) (int, time.Duration) {
+	q := unixSec / 60
+	weekMin := int((q + 4320) % minutesPerWeek)
+	if weekMin < 0 {
+		weekMin += minutesPerWeek
+	}
+	return weekMin, time.Duration(unixSec-q*60)*time.Second + time.Duration(nsec)
 }
 
 func getWeekMinuteNonUTC(dt time.Time) (int, time.Duration) {
