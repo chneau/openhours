@@ -456,7 +456,8 @@ func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	eh1 := int(timePart[7]) - '0'
 	em0 := int(timePart[9]) - '0'
 	em1 := int(timePart[10]) - '0'
-	if sh0 > 9 || sh1 > 9 || sm0 > 9 || sm1 > 9 || eh0 > 9 || eh1 > 9 || em0 > 9 || em1 > 9 {
+	if uint(sh0) > 9 || uint(sh1) > 9 || uint(sm0) > 9 || uint(sm1) > 9 ||
+		uint(eh0) > 9 || uint(eh1) > 9 || uint(em0) > 9 || uint(em1) > 9 {
 		return nil
 	}
 	sh := sh0*10 + sh1
@@ -670,24 +671,15 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 		return false
 	}
 	tt := (*timeRepr)(unsafe.Pointer(&t))
-	if (tt.loc == time.UTC || tt.loc == nil) && tt.wall&hasMonotonic == 0 {
+	if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
 		// Go's internal epoch (year 1) aligns with the week, so the
 		// internal seconds alone carry the weekday: no unix offset or
 		// +4320 correction is needed.
-		if ext := tt.ext; ext >= 0 {
-			// Load the mask before the divisions so the fast path no longer
-			// needs to keep oh live across the multiply pipeline; only the
-			// uncached path falls back to the window scan.
+		if u := uint64(tt.ext); u < fastWeekLimit {
 			if bm := oh.bm.Load(); bm != nil {
-				u := uint64(ext)
-				// The two divisions are independent, so they issue in parallel;
-				// subtracting a multiple of 10080 replaces the dependent modulo.
-				wm := uint(u/60 - (u/secondsPerWeek)*minutesPerWeek)
-				return hasOpenMinute(bm, wm)
+				return hasOpenMinute(bm, weekMinuteFast(u))
 			}
-			u := uint64(ext)
-			wm := uint(u/60 - (u/secondsPerWeek)*minutesPerWeek)
-			return oh.isOpenLazyWeekMinute(wm)
+			return oh.isOpenLazyWeekMinute(weekMinuteFast(u))
 		}
 	}
 	return oh.isOpenSlow(t)
@@ -877,6 +869,7 @@ func (oh *OpeningHours) GetTimeToOpenForDuration(from time.Time, duration time.D
 // TimeToOpenForDuration returns the wait duration from `from` until an opening window
 // of at least `duration` begins, and a boolean indicating if such a window exists.
 // This is a zero-allocation value method.
+//
 //go:nosplit
 func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Duration) (time.Duration, bool) {
 	// Resolve the common case directly instead of paying getWait's frame and
@@ -885,29 +878,37 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 		if tbl := oh.trans.Load(); tbl != nil {
 			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
 			if uint64(duration-1) < uint64(weekDuration) {
-				if t, sec, nsec, ok := getWeekMinuteFast(from); ok {
-					e := tableLookup(tbl, t)
-					if e&openMinuteBit != 0 {
-						rem := int(e & minuteDeltaMask)
-						if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
-							return 0, true
+				tt := (*timeRepr)(unsafe.Pointer(&from))
+				if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+					if u := uint64(tt.ext); u < fastWeekLimit {
+						hi, lo := bits.Mul64(u*weekReciprocal, minutesPerWeek)
+						a := lo >> 58
+						t := int(hi)
+						sec := int64(a - (a >> 4))
+						nsec := int64(tt.wall)
+						e := tableLookup(tbl, t)
+						if e&openMinuteBit != 0 {
+							rem := int(e & minuteDeltaMask)
+							if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
+								return 0, true
+							}
+							// The current run is too short; check the run that
+							// starts after it closes before walking the table.
+							cur := t + rem
+							if cur >= minutesPerWeek {
+								cur -= minutesPerWeek
+							}
+							e2 := tableLookup(tbl, cur)
+							if time.Duration(e2>>16)*time.Minute >= duration {
+								waitMin := rem + int(e2&minuteDeltaMask)
+								return time.Duration(waitMin)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
+							}
+						} else if time.Duration(e>>16)*time.Minute >= duration {
+							return time.Duration(e&minuteDeltaMask)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
 						}
-						// The current run is too short; check the run that
-						// starts after it closes before walking the table.
-						cur := t + rem
-						if cur >= minutesPerWeek {
-							cur -= minutesPerWeek
-						}
-						e2 := tableLookup(tbl, cur)
-						if time.Duration(e2>>16)*time.Minute >= duration {
-							waitMin := rem + int(e2&minuteDeltaMask)
-							return time.Duration(waitMin)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
-						}
-					} else if time.Duration(e>>16)*time.Minute >= duration {
-						return time.Duration(e&minuteDeltaMask)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
+						d, _, ok := waitForDuration(tbl, t, sec, nsec, duration)
+						return d, ok
 					}
-					d, _, ok := waitForDuration(tbl, t, sec, nsec, duration)
-					return d, ok
 				}
 			}
 		}
@@ -1045,9 +1046,6 @@ func tableLookup(tbl *transitionTable, t int) uint32 {
 // boundary shifted by sec seconds and nsec nanoseconds into a Duration. The
 // common exact-minute instant skips the intermediate seconds conversion.
 func minuteDuration(deltaMin, sec, nsec int64) time.Duration {
-	if sec|nsec == 0 {
-		return time.Duration(deltaMin) * time.Minute
-	}
 	return time.Duration(deltaMin*60-sec)*time.Second - time.Duration(nsec)
 }
 
@@ -1063,11 +1061,9 @@ func (oh *OpeningHours) When(from time.Time, duration time.Duration) *time.Time 
 
 // WhenTime returns the time `from` + wait duration when `duration` can be continuously serviced during open hours,
 // and a boolean indicating success. It does not allocate memory on the heap.
+//
 //go:nosplit
 func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.Time, bool) {
-	var d time.Duration
-	var shiftSec int64
-	var fast, ok, resolved bool
 	// Resolve the common case here instead of paying getWait's frame around
 	// the table walk, and resolve the first table entry inline so queries
 	// answered by it never call into the transition walk.
@@ -1075,7 +1071,13 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 		if tbl := oh.trans.Load(); tbl != nil {
 			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
 			if uint64(duration-1) < uint64(weekDuration) {
-				if t, sec, nsec, fastMinute := getWeekMinuteFast(from); fastMinute {
+				ttIn := (*timeRepr)(unsafe.Pointer(&from))
+				if (ttIn.loc == nil || ttIn.loc == time.UTC) && ttIn.wall&hasMonotonic == 0 && uint64(ttIn.ext) < fastWeekLimit {
+					hi, lo := bits.Mul64(uint64(ttIn.ext)*weekReciprocal, minutesPerWeek)
+					a := lo >> 58
+					t := int(hi)
+					sec := int64(a - (a >> 4))
+					nsec := int64(ttIn.wall)
 					e := tableLookup(tbl, t)
 					if e&openMinuteBit != 0 {
 						rem := int64(e & minuteDeltaMask)
@@ -1092,54 +1094,32 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 						e2 := tableLookup(tbl, cur)
 						if d2, runLen := int(e2&minuteDeltaMask), int(e2>>16); time.Duration(runLen)*time.Minute >= duration {
 							waitMin := int(rem) + d2
-							shiftSec = int64(waitMin)*60 - sec
-							tt := (*timeRepr)(unsafe.Pointer(&from))
-							if ext := tt.ext; ext <= maxInt64Minutes {
-								tt.ext = ext + shiftSec
-								tt.wall = 0
-								return from, true
-							}
-							d = time.Duration(shiftSec)*time.Second - time.Duration(nsec)
-							ok = true
-						} else {
-							d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
+							out := timeRepr{ext: ttIn.ext + int64(waitMin)*60 - sec, loc: ttIn.loc}
+							return *(*time.Time)(unsafe.Pointer(&out)), true
 						}
 					} else if time.Duration(e>>16)*time.Minute >= duration {
 						startDelta := int64(e & minuteDeltaMask)
-						shiftSec = startDelta*60 - sec
-						tt := (*timeRepr)(unsafe.Pointer(&from))
-						if ext := tt.ext; ext <= maxInt64Minutes {
-							tt.ext = ext + shiftSec
-							tt.wall = 0
-							return from, true
-						}
-						d = time.Duration(startDelta)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec)
-					} else {
-						d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
+						out := timeRepr{ext: ttIn.ext + startDelta*60 - sec, loc: ttIn.loc}
+						return *(*time.Time)(unsafe.Pointer(&out)), true
 					}
-					fast, resolved = true, true
+					_, shiftSec, ok := waitForDuration(tbl, t, sec, nsec, duration)
+					if !ok {
+						return time.Time{}, false
+					}
+					out := timeRepr{ext: ttIn.ext + shiftSec, loc: ttIn.loc}
+					return *(*time.Time)(unsafe.Pointer(&out)), true
 				}
 			}
 		}
 	}
-	if !resolved {
-		d, shiftSec, fast, ok = oh.getWait(from, duration)
-	}
+	// getWait's fast path is reachable only under the same fast-instant
+	// conditions handled above, so any remaining case takes its slow path.
+	d, _, _, ok := oh.getWait(from, duration)
 	if !ok {
 		return time.Time{}, false
 	}
 	if d == 0 {
 		return from, true
-	}
-	// The wait ends on an exact minute boundary, so on the fast path the
-	// result's nsec is zero and its ext seconds simply shift by shiftSec.
-	if fast {
-		tt := (*timeRepr)(unsafe.Pointer(&from))
-		if ext := tt.ext; ext <= maxInt64Minutes {
-			tt.ext = ext + shiftSec
-			tt.wall = 0
-			return from, true
-		}
 	}
 	nt, ok := addWholeSeconds(from, d)
 	if !ok {
@@ -1149,6 +1129,7 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 }
 
 // NextDur returns whether currently open, and the duration until state changes (shift ends or opens).
+//
 //go:nosplit
 func (oh *OpeningHours) NextDur(t time.Time) (bool, time.Duration) {
 	if oh == nil {
@@ -1183,6 +1164,7 @@ func (oh *OpeningHours) nextDurSlow(t time.Time) (bool, time.Duration) {
 }
 
 // NextDate returns whether currently open, and the time when the status changes.
+//
 //go:nosplit
 func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
 	if oh == nil {
@@ -1195,15 +1177,17 @@ func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
 		// duration addition avoids its division by 1e9 and saturation path.
 		raw := t
 		tt := (*timeRepr)(unsafe.Pointer(&raw))
-		if (tt.loc == time.UTC || tt.loc == nil) && tt.wall&hasMonotonic == 0 {
-			if ext := tt.ext; ext >= 0 && ext <= maxInt64Minutes {
-				u := uint64(ext)
-				q := u / 60
-				e := tableLookup(tbl, int(q-(u/secondsPerWeek)*minutesPerWeek))
-				rem := uint64(e & minuteDeltaMask)
-				// The target lies on a minute boundary: ext - (u - q*60)
-				// reduces to q*60, so the whole result is (q+rem)*60.
-				out := timeRepr{ext: int64((q + rem) * 60), loc: tt.loc}
+		if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+			if u := uint64(tt.ext); u < fastWeekLimit {
+				hi, lo := bits.Mul64(u*weekReciprocal, minutesPerWeek)
+				a := lo >> 58
+				sub := int64(a - (a >> 4))
+				e := tableLookup(tbl, int(hi))
+				rem := int64(e & minuteDeltaMask)
+				// The target lies on a minute boundary: ext - sub is the
+				// current minute start, so shifting by rem minutes gives
+				// ext - sub + rem*60.
+				out := timeRepr{ext: tt.ext - sub + rem*60, loc: tt.loc}
 				return e&openMinuteBit != 0, *(*time.Time)(unsafe.Pointer(&out))
 			}
 		}
@@ -1237,10 +1221,6 @@ const (
 	openMinuteBit   = uint32(1) << 15
 	minuteDeltaMask = uint32(0x7fff)
 )
-
-// maxInt64Minutes bounds the ext seconds for which NextDate's direct
-// minute-boundary addition cannot overflow int64 (one full week is 604800 s).
-const maxInt64Minutes = int64(1<<63 - 1 - minutesPerWeek*60)
 
 // ensureTable builds the transition table on first use for uncached schedules.
 func (oh *OpeningHours) ensureTable() bool {
@@ -1700,13 +1680,30 @@ func addDurOverflow(ext, d int64) int64 {
 // arithmetic (one multiply instead of two). It is small enough to inline into
 // every query hot path, avoiding the call/frame of the full dispatcher. ok is
 // false for monotonic, pre-year-1 and non-UTC instants.
+const (
+	// fastWeekLimit bounds the internal seconds handled by the reciprocal
+	// reduction below. It keeps the rounding error of the 64-bit multiply
+	// well below one minute/second unit; it covers ~34,800 years after year 1.
+	fastWeekLimit  = uint64(1) << 40
+	weekReciprocal = 30500568904944 // ceil(2^64 / 604800)
+)
+
+// weekMinuteFast reduces non-negative internal seconds u (< fastWeekLimit) to
+// the week minute. It multiplies by ceil(2^64/604800) and takes the high half
+// of a second multiply by 10080, so only one constant multiply is needed at
+// the call site instead of a division by 60 and one by 604800.
+func weekMinuteFast(u uint64) uint {
+	hi, _ := bits.Mul64(u*weekReciprocal, minutesPerWeek)
+	return uint(hi)
+}
+
 func getWeekMinuteFast(dt time.Time) (min int, sec int64, nsec int64, ok bool) {
 	tt := (*timeRepr)(unsafe.Pointer(&dt))
-	if (tt.loc == time.UTC || tt.loc == nil) && tt.wall&hasMonotonic == 0 {
-		if ext := tt.ext; ext >= 0 {
-			u := uint64(ext)
-			q := u / 60
-			return int(q - (u/secondsPerWeek)*minutesPerWeek), int64(u - q*60), int64(tt.wall), true
+	if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+		if u := uint64(tt.ext); u < fastWeekLimit {
+			hi, lo := bits.Mul64(u*weekReciprocal, minutesPerWeek)
+			a := lo >> 58
+			return int(hi), int64(a - (a >> 4)), int64(tt.wall), true
 		}
 	}
 	return 0, 0, 0, false
