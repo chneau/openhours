@@ -878,6 +878,26 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
 			if uint64(duration-1) < uint64(weekDuration) {
 				if t, sec, nsec, ok := getWeekMinuteFast(from); ok {
+					e := tableLookup(tbl, t)
+					if e&openMinuteBit != 0 {
+						rem := int(e & minuteDeltaMask)
+						if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
+							return 0, true
+						}
+						// The current run is too short; check the run that
+						// starts after it closes before walking the table.
+						cur := t + rem
+						if cur >= minutesPerWeek {
+							cur -= minutesPerWeek
+						}
+						e2 := tableLookup(tbl, cur)
+						if time.Duration(e2>>16)*time.Minute >= duration {
+							waitMin := rem + int(e2&minuteDeltaMask)
+							return time.Duration(waitMin)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
+						}
+					} else if time.Duration(e>>16)*time.Minute >= duration {
+						return time.Duration(e&minuteDeltaMask)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
+					}
 					d, _, ok := waitForDuration(tbl, t, sec, nsec, duration)
 					return d, ok
 				}
@@ -1053,7 +1073,28 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 						if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
 							return from, true
 						}
-						d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
+						// The current run is too short. The next entry after it
+						// closes holds the next gap and run length, so resolve a
+						// following long-enough run without walking the table.
+						cur := t + int(rem)
+						if cur >= minutesPerWeek {
+							cur -= minutesPerWeek
+						}
+						e2 := tableLookup(tbl, cur)
+						if d2, runLen := int(e2&minuteDeltaMask), int(e2>>16); time.Duration(runLen)*time.Minute >= duration {
+							waitMin := int(rem) + d2
+							shiftSec = int64(waitMin)*60 - sec
+							tt := (*timeRepr)(unsafe.Pointer(&from))
+							if ext := tt.ext; ext <= maxInt64Minutes {
+								tt.ext = ext + shiftSec
+								tt.wall = 0
+								return from, true
+							}
+							d = time.Duration(shiftSec)*time.Second - time.Duration(nsec)
+							ok = true
+						} else {
+							d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
+						}
 					} else if time.Duration(e>>16)*time.Minute >= duration {
 						startDelta := int64(e & minuteDeltaMask)
 						shiftSec = startDelta*60 - sec
