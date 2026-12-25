@@ -1797,6 +1797,9 @@ func getWeekMinuteSlow(dt time.Time) (int, time.Duration) {
 
 func getWeekMinuteNegative(ext, nsec int64) (int, time.Duration) {
 	q := ext / 60
+	if ext%60 != 0 && ext < 0 {
+		q--
+	}
 	weekMin := int(q % minutesPerWeek)
 	if weekMin < 0 {
 		weekMin += minutesPerWeek
@@ -1806,6 +1809,9 @@ func getWeekMinuteNegative(ext, nsec int64) (int, time.Duration) {
 
 func getWeekMinuteNegativeUnix(unixSec, nsec int64) (int, time.Duration) {
 	q := unixSec / 60
+	if unixSec%60 != 0 && unixSec < 0 {
+		q--
+	}
 	weekMin := int((q + 4320) % minutesPerWeek)
 	if weekMin < 0 {
 		weekMin += minutesPerWeek
