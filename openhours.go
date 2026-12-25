@@ -417,29 +417,64 @@ func ParseUncached(expression string) *OpeningHours {
 func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	digitIdx := -1
 	for i := 0; i < len(trimmed); i++ {
-		if c := trimmed[i]; c >= '0' && c <= '9' {
+		c := trimmed[i]
+		if c >= '0' && c <= '9' {
 			digitIdx = i
 			break
+		}
+		// A rule separator before the first digit means this is a multi-rule
+		// expression, which the general parser must handle. The strict time
+		// format check below rejects any other ';' in the tail, so scanning for
+		// separators here avoids a separate substring search over dayPart.
+		if c == ';' {
+			return nil
 		}
 	}
 	if digitIdx <= 0 {
 		return nil
 	}
 	timePart := trimmed[digitIdx:]
-	if len(timePart) != 11 || timePart[5] != '-' {
+	if len(timePart) != 11 || timePart[5] != '-' || timePart[2] != ':' || timePart[8] != ':' {
 		return nil
 	}
-	s, ok1 := parseTime5(timePart[:5])
-	e, ok2 := parseTime5(timePart[6:])
-	if !ok1 || !ok2 || s >= e || (s == 0 && e == 1440) {
+	// Parse the two fixed-width HH:MM fields directly. The length check above
+	// proves every index in bounds, so this avoids two parseTime5 calls and
+	// their per-access bounds checks.
+	sh0 := int(timePart[0]) - '0'
+	sh1 := int(timePart[1]) - '0'
+	sm0 := int(timePart[3]) - '0'
+	sm1 := int(timePart[4]) - '0'
+	eh0 := int(timePart[6]) - '0'
+	eh1 := int(timePart[7]) - '0'
+	em0 := int(timePart[9]) - '0'
+	em1 := int(timePart[10]) - '0'
+	if sh0 > 9 || sh1 > 9 || sm0 > 9 || sm1 > 9 || eh0 > 9 || eh1 > 9 || em0 > 9 || em1 > 9 {
 		return nil
 	}
-	dayPart := trimmed[:digitIdx]
-	if strings.IndexByte(dayPart, ';') >= 0 {
+	sh := sh0*10 + sh1
+	sm := sm0*10 + sm1
+	eh := eh0*10 + eh1
+	em := em0*10 + em1
+	if sh >= 24 || sm >= 60 || eh >= 24 || em >= 60 {
 		return nil
 	}
-	dayPart = trimSpaceFast(dayPart)
-	dayMask := parseDayMask(dayPart)
+	s := sh*60 + sm
+	e := eh*60 + em
+	if s >= e || (s == 0 && e == 1440) {
+		return nil
+	}
+	dayPart := trimSpaceFast(trimmed[:digitIdx])
+	var dayMask int
+	if len(dayPart) == 5 && dayPart[2] == '-' {
+		start := dayTwo(dayPart[:2])
+		end := dayTwo(dayPart[3:])
+		if start < 0 || end < 0 {
+			return nil
+		}
+		dayMask = int(dayRangeMasks[start][end])
+	} else {
+		dayMask = parseDayMask(dayPart)
+	}
 	if dayMask == 0 {
 		return nil
 	}
@@ -448,12 +483,14 @@ func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 		return nil
 	}
 	oh := &OpeningHours{expression: expression}
-	i := 0
+	// The popcount check above guarantees there are at most inlineWindowCap
+	// days, so advancing through winBuf directly needs no bounds checks.
+	wp := unsafe.Pointer(&oh.winBuf[0])
 	for dm := dayMask; dm != 0; dm &= dm - 1 {
 		day := bits.TrailingZeros8(uint8(dm))
 		base := day * 1440
-		oh.winBuf[i] = compactWindow{uint16(base + s), uint16(base + e)}
-		i++
+		*(*compactWindow)(wp) = compactWindow{uint16(base + s), uint16(base + e)}
+		wp = unsafe.Add(wp, unsafe.Sizeof(compactWindow{}))
 	}
 	oh.state.Store(tableLazy | uint32(n))
 	return oh
@@ -830,6 +867,17 @@ func (oh *OpeningHours) GetTimeToOpenForDuration(from time.Time, duration time.D
 // of at least `duration` begins, and a boolean indicating if such a window exists.
 // This is a zero-allocation value method.
 func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Duration) (time.Duration, bool) {
+	// Resolve the common case directly instead of paying getWait's frame and
+	// four-value return around the table walk, mirroring WhenTime.
+	if oh != nil && int32(oh.state.Load()) < 0 {
+		const weekDuration = time.Duration(minutesPerWeek) * time.Minute
+		if uint64(duration-1) < uint64(weekDuration) {
+			if t, sec, nsec, ok := getWeekMinuteFast(from); ok {
+				d, _, ok := waitForDuration(oh.trans, t, sec, nsec, duration)
+				return d, ok
+			}
+		}
+	}
 	d, _, _, ok := oh.getWait(from, duration)
 	return d, ok
 }
@@ -896,7 +944,8 @@ func (oh *OpeningHours) getWaitSlow(from time.Time, duration time.Duration) (d t
 func waitForDuration(tbl *transitionTable, t int, sec, nsec int64, duration time.Duration) (d time.Duration, shiftSec int64, ok bool) {
 	cur := t
 	elapsed := 0
-	if e := tableLookup(tbl, cur); e&openMinuteBit != 0 {
+	e := tableLookup(tbl, cur)
+	if e&openMinuteBit != 0 {
 		rem := int64(e & minuteDeltaMask)
 		if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
 			return 0, 0, true
@@ -906,6 +955,21 @@ func waitForDuration(tbl *transitionTable, t int, sec, nsec int64, duration time
 			cur -= minutesPerWeek
 		}
 		elapsed = int(rem)
+	} else {
+		// Closed at t: the loaded entry already holds both the delta to the
+		// next opening run and that run's length, so resolve it without a
+		// second lookup at the same minute.
+		startDelta := int(e & minuteDeltaMask)
+		runLen := int(e >> 16)
+		if time.Duration(runLen)*time.Minute >= duration {
+			shiftSec = int64(startDelta)*60 - sec
+			return time.Duration(shiftSec)*time.Second - time.Duration(nsec), shiftSec, true
+		}
+		elapsed = startDelta + runLen
+		cur += elapsed
+		if cur >= minutesPerWeek {
+			cur -= minutesPerWeek
+		}
 	}
 
 	// Jump from transition to transition through the table until one full week
@@ -2027,7 +2091,7 @@ func parseTimesToRule(timePart string, rule *openingRule) {
 }
 
 func parseTime5(s string) (int, bool) {
-	if s[2] != ':' {
+	if len(s) != 5 || s[2] != ':' {
 		return 0, false
 	}
 	h0, h1, m0, m1 := s[0]-'0', s[1]-'0', s[3]-'0', s[4]-'0'
