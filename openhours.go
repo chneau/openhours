@@ -671,7 +671,9 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 		return false
 	}
 	tt := (*timeRepr)(unsafe.Pointer(&t))
-	if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+	// Package time stores every UTC instant with loc==nil, never &utcLoc,
+	// so one pointer test covers UTC.
+	if tt.loc == nil && tt.wall&hasMonotonic == 0 {
 		// Go's internal epoch (year 1) aligns with the week, so the
 		// internal seconds alone carry the weekday: no unix offset or
 		// +4320 correction is needed.
@@ -728,7 +730,7 @@ func (oh *OpeningHours) isOpenSlow(t time.Time) bool {
 	tt := (*timeRepr)(unsafe.Pointer(&t))
 	var wm uint
 	switch {
-	case tt.loc != time.UTC && tt.loc != nil:
+	case tt.loc != nil:
 		wm = uint(timeToWeekMinuteNonUTC(t))
 	case tt.wall&hasMonotonic != 0:
 		unixSec := int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
@@ -879,7 +881,7 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
 			if uint64(duration-1) < uint64(weekDuration) {
 				tt := (*timeRepr)(unsafe.Pointer(&from))
-				if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+				if tt.loc == nil && tt.wall&hasMonotonic == 0 {
 					if u := uint64(tt.ext); u < fastWeekLimit {
 						hi, lo := bits.Mul64(u*weekReciprocal, minutesPerWeek)
 						a := lo >> 58
@@ -1072,7 +1074,7 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
 			if uint64(duration-1) < uint64(weekDuration) {
 				ttIn := (*timeRepr)(unsafe.Pointer(&from))
-				if (ttIn.loc == nil || ttIn.loc == time.UTC) && ttIn.wall&hasMonotonic == 0 && uint64(ttIn.ext) < fastWeekLimit {
+				if ttIn.loc == nil && ttIn.wall&hasMonotonic == 0 && uint64(ttIn.ext) < fastWeekLimit {
 					hi, lo := bits.Mul64(uint64(ttIn.ext)*weekReciprocal, minutesPerWeek)
 					a := lo >> 58
 					t := int(hi)
@@ -1177,7 +1179,7 @@ func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
 		// duration addition avoids its division by 1e9 and saturation path.
 		raw := t
 		tt := (*timeRepr)(unsafe.Pointer(&raw))
-		if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+		if tt.loc == nil && tt.wall&hasMonotonic == 0 {
 			if u := uint64(tt.ext); u < fastWeekLimit {
 				hi, lo := bits.Mul64(u*weekReciprocal, minutesPerWeek)
 				a := lo >> 58
@@ -1699,7 +1701,7 @@ func weekMinuteFast(u uint64) uint {
 
 func getWeekMinuteFast(dt time.Time) (min int, sec int64, nsec int64, ok bool) {
 	tt := (*timeRepr)(unsafe.Pointer(&dt))
-	if (tt.loc == nil || tt.loc == time.UTC) && tt.wall&hasMonotonic == 0 {
+	if tt.loc == nil && tt.wall&hasMonotonic == 0 {
 		if u := uint64(tt.ext); u < fastWeekLimit {
 			hi, lo := bits.Mul64(u*weekReciprocal, minutesPerWeek)
 			a := lo >> 58
@@ -1712,11 +1714,11 @@ func getWeekMinuteFast(dt time.Time) (min int, sec int64, nsec int64, ok bool) {
 // getWeekMinuteSlow handles monotonic, pre-year-1 and non-UTC instants.
 func getWeekMinuteSlow(dt time.Time) (int, time.Duration) {
 	tt := (*timeRepr)(unsafe.Pointer(&dt))
-	if (tt.loc == time.UTC || tt.loc == nil) && tt.wall&hasMonotonic == 0 {
+	if tt.loc == nil && tt.wall&hasMonotonic == 0 {
 		// Non-monotonic UTC reaches here only when ext < 0 (pre-year-1).
 		return getWeekMinuteNegative(tt.ext, int64(tt.wall))
 	}
-	if tt.loc != time.UTC && tt.loc != nil {
+	if tt.loc != nil {
 		return getWeekMinuteNonUTC(dt)
 	}
 	nsec := int64(tt.wall & nsecMask)
