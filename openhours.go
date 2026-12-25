@@ -466,15 +466,14 @@ func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	if digitIdx <= 0 {
 		return nil
 	}
-	timePart := trimmed[digitIdx:]
-	if len(timePart) != 11 {
+	if n-digitIdx != 11 {
 		return nil
 	}
 	// Validate and parse the fixed-width "HH:MM-HH:MM" form with two 8-byte
 	// loads. The separator bytes are masked out of the digit checks and
 	// checked in the same loads; the remaining masked bytes are (c ^ '0') for
 	// each digit, which must all be <= 9.
-	tp := unsafe.Pointer(unsafe.StringData(timePart))
+	tp := unsafe.Add(unsafe.Pointer(unsafe.StringData(trimmed)), digitIdx)
 	w0 := *(*uint64)(tp)
 	w1 := *(*uint64)(unsafe.Add(tp, 3))
 	const sepMask = uint64(0x0000ff0000ff0000)
@@ -492,13 +491,16 @@ func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	if ((x0+highSeven)|x0|(x1+highSeven)|x1)&highBits != 0 {
 		return nil
 	}
-	shv := uint16(x0)
-	smv := uint16(x0 >> 24)
-	ehv := uint16(x0 >> 48)
-	emv := uint16(x1 >> 48)
-	sh := int(shv&0xff)*10 + int(shv>>8)
-	sm := int(smv&0xff)*10 + int(smv>>8)
-	eh := int(ehv&0xff)*10 + int(ehv>>8)
+	// x0 holds the start hour/minute and end hour digit pairs at bytes
+	// 0/1, 3/4 and 6/7. Multiply all tens bytes by 10 and add the adjacent
+	// ones bytes in parallel (each lane stays below 100, so no lane carries).
+	tens := x0 & 0x00ff0000ff0000ff
+	ones := (x0 & 0xff00ff00ff00ff00) >> 8
+	vals := tens*10 + ones
+	emv := (x1 >> 48) & 0xffff
+	sh := int(vals & 0xff)
+	sm := int((vals >> 24) & 0xff)
+	eh := int((vals >> 48) & 0xff)
 	em := int(emv&0xff)*10 + int(emv>>8)
 	if sh >= 24 || sm >= 60 || eh >= 24 || em >= 60 {
 		return nil
@@ -508,12 +510,18 @@ func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	if s >= e {
 		return nil
 	}
-	dayPart := trimSpaceFast(trimmed[:digitIdx])
+	// trimmed has no leading whitespace left (ParseUncached trimmed it or
+	// verified printable ASCII ends), so only trailing blanks need removing.
+	dayEnd := digitIdx
+	for dayEnd > 0 && (trimmed[dayEnd-1] == ' ' || trimmed[dayEnd-1] == '\t') {
+		dayEnd--
+	}
+	dayPart := trimmed[:dayEnd]
 	var dayMask int
 	if len(dayPart) == 5 && dayPart[2] == '-' {
 		start := dayTwo(dayPart[:2])
 		end := dayTwo(dayPart[3:])
-		if start < 0 || end < 0 {
+		if uint(start) > 6 || uint(end) > 6 {
 			return nil
 		}
 		dayMask = int(dayRangeMasks[start][end])
