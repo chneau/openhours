@@ -845,7 +845,7 @@ func (oh *OpeningHours) GetCurrentShiftEnd(t time.Time) *time.Time {
 		return nil
 	}
 	diffMin := int64(e & minuteDeltaMask)
-	dur := time.Duration(diffMin*60-sec)*time.Second - time.Duration(nsec)
+	dur := time.Duration(diffMin)*time.Minute - (time.Duration(sec)*time.Second + time.Duration(nsec))
 	nt, ok := addWholeSeconds(t, dur)
 	if !ok {
 		nt = addDurationSlow(nt, dur)
@@ -949,7 +949,7 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 						e := tableLookup(tbl, t)
 						if e&openMinuteBit != 0 {
 							rem := int(e & minuteDeltaMask)
-							if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
+							if time.Duration(rem)*time.Minute-(time.Duration(sec)*time.Second+time.Duration(nsec)) >= duration {
 								return 0, true
 							}
 							// The current run is too short; check the run that
@@ -961,10 +961,10 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 							e2 := tableLookup(tbl, cur)
 							if time.Duration(e2>>16)*time.Minute >= duration {
 								waitMin := rem + int(e2&minuteDeltaMask)
-								return time.Duration(waitMin)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
+								return minuteDuration(int64(waitMin), sec, nsec), true
 							}
 						} else if time.Duration(e>>16)*time.Minute >= duration {
-							return time.Duration(e&minuteDeltaMask)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec), true
+							return minuteDuration(int64(e&minuteDeltaMask), sec, nsec), true
 						}
 						d, _, ok := waitForDuration(tbl, t, sec, nsec, duration)
 						return d, ok
@@ -1043,7 +1043,7 @@ func waitForDuration(tbl *transitionTable, t int, sec, nsec int64, duration time
 	e := tableLookup(tbl, cur)
 	if e&openMinuteBit != 0 {
 		rem := int64(e & minuteDeltaMask)
-		if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
+		if time.Duration(rem)*time.Minute-(time.Duration(sec)*time.Second+time.Duration(nsec)) >= duration {
 			return 0, 0, true
 		}
 		cur += int(rem)
@@ -1059,7 +1059,7 @@ func waitForDuration(tbl *transitionTable, t int, sec, nsec int64, duration time
 		runLen := int(e >> 16)
 		if time.Duration(runLen)*time.Minute >= duration {
 			shiftSec = int64(startDelta)*60 - sec
-			return time.Duration(shiftSec)*time.Second - time.Duration(nsec), shiftSec, true
+			return minuteDuration(int64(startDelta), sec, nsec), shiftSec, true
 		}
 		elapsed = startDelta + runLen
 		cur += elapsed
@@ -1086,7 +1086,7 @@ func waitForDuration(tbl *transitionTable, t int, sec, nsec int64, duration time
 				waitMin += minutesPerWeek
 			}
 			shiftSec = int64(waitMin)*60 - sec
-			return time.Duration(shiftSec)*time.Second - time.Duration(nsec), shiftSec, true
+			return minuteDuration(int64(waitMin), sec, nsec), shiftSec, true
 		}
 		elapsed += startDelta + runLen
 		cur = start + runLen
@@ -1106,7 +1106,10 @@ func tableLookup(tbl *transitionTable, t int) uint32 {
 // boundary shifted by sec seconds and nsec nanoseconds into a Duration. The
 // common exact-minute instant skips the intermediate seconds conversion.
 func minuteDuration(deltaMin, sec, nsec int64) time.Duration {
-	return time.Duration(deltaMin*60-sec)*time.Second - time.Duration(nsec)
+	// Scale the minute delta and the sub-minute remainder independently so
+	// the two constant multiplies can issue in parallel (and the remainder
+	// no longer sits on the table-load-to-result dependency chain).
+	return time.Duration(deltaMin)*time.Minute - (time.Duration(sec)*time.Second + time.Duration(nsec))
 }
 
 // When returns the time `from` + wait duration when `duration` can be continuously serviced during open hours,
@@ -1141,7 +1144,7 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 					e := tableLookup(tbl, t)
 					if e&openMinuteBit != 0 {
 						rem := int64(e & minuteDeltaMask)
-						if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
+						if time.Duration(rem)*time.Minute-(time.Duration(sec)*time.Second+time.Duration(nsec)) >= duration {
 							return from, true
 						}
 						// The current run is too short. The next entry after it
@@ -1247,7 +1250,7 @@ func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
 				// The target lies on a minute boundary: ext - sub is the
 				// current minute start, so shifting by rem minutes gives
 				// ext - sub + rem*60.
-				out := timeRepr{ext: tt.ext - sub + rem*60, loc: tt.loc}
+				out := timeRepr{ext: tt.ext - sub + (rem << 6) - (rem << 2), loc: tt.loc}
 				return e&openMinuteBit != 0, *(*time.Time)(unsafe.Pointer(&out))
 			}
 		}
