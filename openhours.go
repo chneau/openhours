@@ -795,14 +795,22 @@ func (oh *OpeningHours) isOpenSlow(t time.Time) bool {
 		if unixSec >= 0 {
 			wm = uint((uint64(unixSec)/60 + 4320) % minutesPerWeek)
 		} else {
-			weekMin := int((unixSec/60 + 4320) % minutesPerWeek)
+			q := unixSec / 60
+			if unixSec%60 != 0 {
+				q--
+			}
+			weekMin := int((q + 4320) % minutesPerWeek)
 			if weekMin < 0 {
 				weekMin += minutesPerWeek
 			}
 			wm = uint(weekMin)
 		}
 	default:
-		weekMin := int((tt.ext / 60) % minutesPerWeek)
+		q := tt.ext / 60
+		if tt.ext%60 != 0 && tt.ext < 0 {
+			q--
+		}
+		weekMin := int(q % minutesPerWeek)
 		if weekMin < 0 {
 			weekMin += minutesPerWeek
 		}
