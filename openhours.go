@@ -639,10 +639,7 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 			wm := uint(u/60 - (u/secondsPerWeek)*minutesPerWeek)
 			bm := oh.bm.Load()
 			if bm == nil {
-				bm = oh.buildBitmask()
-				if bm == nil {
-					return false
-				}
+				return oh.isOpenLazyWeekMinute(wm)
 			}
 			return hasOpenMinute(bm, wm)
 		}
@@ -650,13 +647,39 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 	return oh.isOpenSlow(t)
 }
 
-// buildBitmask materializes the mask for an uncached schedule on first query.
-// It is kept out of line so IsOpen's hot path pays no call overhead.
+// isOpenLazyWeekMinute answers a query for a schedule whose bitmask has not
+// been materialized (an uncached parse). Windows are immutable and sorted, so
+// scanning them directly is race-free and avoids allocating the 1.2 KB mask
+// and 40 KB transition table for one-shot queries. It is kept out of line so
+// IsOpen's bitmask hot path pays no call overhead.
 //
 //go:noinline
-func (oh *OpeningHours) buildBitmask() *bitmask {
-	oh.ensureTable()
-	return oh.bm.Load()
+func (oh *OpeningHours) isOpenLazyWeekMinute(wm uint) bool {
+	n := int(oh.state.Load() & nwinMask)
+	if n == 0 {
+		return false
+	}
+	if oh.extra != nil {
+		for _, w := range unsafe.Slice(oh.extra, n) {
+			if wm < uint(w.Start) {
+				return false
+			}
+			if wm < uint(w.End) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range n {
+		w := oh.winBuf[i]
+		if wm < uint(w.start) {
+			return false
+		}
+		if wm < uint(w.end) {
+			return true
+		}
+	}
+	return false
 }
 
 // isOpenSlow handles monotonic, pre-year-1 and non-UTC instants so that the
@@ -664,46 +687,33 @@ func (oh *OpeningHours) buildBitmask() *bitmask {
 //
 //go:noinline
 func (oh *OpeningHours) isOpenSlow(t time.Time) bool {
-	bm := oh.bm.Load()
-	if bm == nil {
-		oh.ensureTable()
-		bm = oh.bm.Load()
-		if bm == nil {
-			// Zero-value OpeningHours has no schedule.
-			return false
+	tt := (*timeRepr)(unsafe.Pointer(&t))
+	var wm uint
+	switch {
+	case tt.loc != time.UTC && tt.loc != nil:
+		wm = uint(timeToWeekMinuteNonUTC(t))
+	case tt.wall&hasMonotonic != 0:
+		unixSec := int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
+		if unixSec >= 0 {
+			wm = uint((uint64(unixSec)/60 + 4320) % minutesPerWeek)
+		} else {
+			weekMin := int((unixSec/60 + 4320) % minutesPerWeek)
+			if weekMin < 0 {
+				weekMin += minutesPerWeek
+			}
+			wm = uint(weekMin)
 		}
+	default:
+		weekMin := int((tt.ext / 60) % minutesPerWeek)
+		if weekMin < 0 {
+			weekMin += minutesPerWeek
+		}
+		wm = uint(weekMin)
 	}
-	tt := (*timeRepr)(unsafe.Pointer(&t))
-	if tt.loc != time.UTC && tt.loc != nil {
-		return hasOpenMinute(bm, uint(timeToWeekMinuteNonUTC(t)))
+	if bm := oh.bm.Load(); bm != nil {
+		return hasOpenMinute(bm, wm)
 	}
-	if tt.wall&hasMonotonic != 0 {
-		return oh.isOpenMonotonic(t, bm)
-	}
-	return oh.isOpenNegative(tt.ext, bm)
-}
-
-//go:noinline
-func (oh *OpeningHours) isOpenMonotonic(t time.Time, bm *bitmask) bool {
-	tt := (*timeRepr)(unsafe.Pointer(&t))
-	unixSec := int64(tt.wall<<1>>(nsecShift+1)) + internalToUnix
-	if unixSec >= 0 {
-		return hasOpenMinute(bm, uint((uint64(unixSec)/60+4320)%minutesPerWeek))
-	}
-	weekMin := int((unixSec/60 + 4320) % minutesPerWeek)
-	if weekMin < 0 {
-		weekMin += minutesPerWeek
-	}
-	return hasOpenMinute(bm, uint(weekMin))
-}
-
-// isOpenNegative handles pre-year-1 UTC instants on the cold path.
-func (oh *OpeningHours) isOpenNegative(ext int64, bm *bitmask) bool {
-	weekMin := int((ext / 60) % minutesPerWeek)
-	if weekMin < 0 {
-		weekMin += minutesPerWeek
-	}
-	return hasOpenMinute(bm, uint(weekMin))
+	return oh.isOpenLazyWeekMinute(wm)
 }
 
 func timeToWeekMinuteNonUTC(t time.Time) int {

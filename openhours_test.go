@@ -679,12 +679,19 @@ func runDecodeJSON(data []byte, base, reps int) {
 	}
 }
 
-func runStressParse(pool []string, reps int) {
+var stressSink uint64
+
+func runStressParse(pool []string, fixedTime time.Time, reps int) {
+	var sum uint64
 	for r := 0; r < reps; r++ {
-		for i := 0; i < len(pool); i++ {
-			_ = ParseUncached(pool[i])
+		for _, expr := range pool {
+			oh := ParseUncached(expr)
+			if oh.IsOpen(fixedTime) {
+				sum++
+			}
 		}
 	}
+	stressSink += sum
 }
 
 func TestRunCSBenchmarkComparison(t *testing.T) {
@@ -780,7 +787,8 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 	fmt.Printf("9. JSON Deserialize (%dk calls):           %4d ms (%.5f us/op, %.1f B/op)\n", total9/1000, dur9.Milliseconds(), float64(dur9.Nanoseconds())/float64(total9)/1000.0, alloc9)
 
 	// 10. Simulation Stress Test (5,000 unique objects): precomputed distinct
-	// expressions parsed through the uncached parser.
+	// expressions parsed through the uncached parser, each followed by one
+	// representative IsOpen query at the fixed Monday 10:00 timestamp.
 	stressPool := make([]string, 5000)
 	for i := range stressPool {
 		hStart := 6 + (i % 12)
@@ -790,10 +798,10 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 		stressPool[i] = fmt.Sprintf("Mo-Fr %02d:%02d-%02d:%02d", hStart, mStart, hEnd, mEnd)
 	}
 	dur10, bytes10, total10 := benchMeasure(5000, benchTarget, func(reps int) {
-		runStressParse(stressPool, reps)
+		runStressParse(stressPool, fixedTime, reps)
 	})
 	alloc10 := float64(bytes10) / float64(total10)
-	fmt.Printf("10. Stress Test (%d unique objects):      %4d ms (%.4f ms/obj, %.1f B/obj)\n", total10, dur10.Milliseconds(), float64(dur10.Nanoseconds())/float64(total10)/1000000.0, alloc10)
+	fmt.Printf("10. Stress Test (%d unique objects):      %4d ms (%.3f us/obj, %.1f B/obj)\n", len(stressPool), dur10.Milliseconds(), float64(dur10.Nanoseconds())/float64(total10)/1000.0, alloc10)
 	fmt.Println("========================================================")
 }
 
