@@ -661,6 +661,8 @@ func hasOpenMinute(bm *bitmask, wm uint) bool {
 }
 
 // IsOpen returns true if the specified time is within opening hours.
+//
+//go:nosplit
 func (oh *OpeningHours) IsOpen(t time.Time) bool {
 	// No empty-window guard: an empty schedule has an all-zero bitmask, so the
 	// bit test below already returns false.
@@ -673,15 +675,19 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 		// internal seconds alone carry the weekday: no unix offset or
 		// +4320 correction is needed.
 		if ext := tt.ext; ext >= 0 {
-			u := uint64(ext)
-			// The two divisions are independent, so they issue in parallel;
-			// subtracting a multiple of 10080 replaces the dependent modulo.
-			wm := uint(u/60 - (u/secondsPerWeek)*minutesPerWeek)
-			bm := oh.bm.Load()
-			if bm == nil {
-				return oh.isOpenLazyWeekMinute(wm)
+			// Load the mask before the divisions so the fast path no longer
+			// needs to keep oh live across the multiply pipeline; only the
+			// uncached path falls back to the window scan.
+			if bm := oh.bm.Load(); bm != nil {
+				u := uint64(ext)
+				// The two divisions are independent, so they issue in parallel;
+				// subtracting a multiple of 10080 replaces the dependent modulo.
+				wm := uint(u/60 - (u/secondsPerWeek)*minutesPerWeek)
+				return hasOpenMinute(bm, wm)
 			}
-			return hasOpenMinute(bm, wm)
+			u := uint64(ext)
+			wm := uint(u/60 - (u/secondsPerWeek)*minutesPerWeek)
+			return oh.isOpenLazyWeekMinute(wm)
 		}
 	}
 	return oh.isOpenSlow(t)
@@ -815,6 +821,7 @@ func (oh *OpeningHours) TimeToOpen(from time.Time) (time.Duration, bool) {
 	return oh.getTimeToOpen(from)
 }
 
+//go:nosplit
 func (oh *OpeningHours) getTimeToOpen(from time.Time) (time.Duration, bool) {
 	if oh == nil {
 		return 0, false
@@ -870,6 +877,7 @@ func (oh *OpeningHours) GetTimeToOpenForDuration(from time.Time, duration time.D
 // TimeToOpenForDuration returns the wait duration from `from` until an opening window
 // of at least `duration` begins, and a boolean indicating if such a window exists.
 // This is a zero-allocation value method.
+//go:nosplit
 func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Duration) (time.Duration, bool) {
 	// Resolve the common case directly instead of paying getWait's frame and
 	// four-value return around the table walk, mirroring WhenTime.
@@ -1055,6 +1063,7 @@ func (oh *OpeningHours) When(from time.Time, duration time.Duration) *time.Time 
 
 // WhenTime returns the time `from` + wait duration when `duration` can be continuously serviced during open hours,
 // and a boolean indicating success. It does not allocate memory on the heap.
+//go:nosplit
 func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.Time, bool) {
 	var d time.Duration
 	var shiftSec int64
@@ -1140,6 +1149,7 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 }
 
 // NextDur returns whether currently open, and the duration until state changes (shift ends or opens).
+//go:nosplit
 func (oh *OpeningHours) NextDur(t time.Time) (bool, time.Duration) {
 	if oh == nil {
 		return false, 0
@@ -1173,6 +1183,7 @@ func (oh *OpeningHours) nextDurSlow(t time.Time) (bool, time.Duration) {
 }
 
 // NextDate returns whether currently open, and the time when the status changes.
+//go:nosplit
 func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
 	if oh == nil {
 		return false, t
