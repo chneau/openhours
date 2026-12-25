@@ -46,7 +46,7 @@ var (
 	emptyBitmask   bitmask
 	allOpenBitmask = func() (bm bitmask) {
 		for i := range bm {
-			bm[i] = ^uint64(0)
+			bm[i] = 1
 		}
 		return bm
 	}()
@@ -56,7 +56,7 @@ var (
 
 	// l1Sentinel seeds l1Cache so hot lookups never need a nil check. It is a
 	// valid cached parse of "24/7".
-	l1Sentinel = &parseSlot{expr: "24/7", oh: alwaysOpenOH, plain: true}
+	l1Sentinel = &parseSlot{expr: "24/7", oh: alwaysOpenOH, json: `"24/7"`}
 
 	// l1Cache is a small, lock-free one-slot cache of the most recently resolved
 	// expression, so that hot repeated parses skip the RWMutex and hash lookup.
@@ -136,9 +136,13 @@ func equalBytes8to63Strings(s, t string) bool {
 }
 
 type parseSlot struct {
-	expr  string
-	oh    *OpeningHours
-	plain bool
+	expr string
+	oh   *OpeningHours
+	// json is the canonical quoted JSON string for expr when expr is plain
+	// (no quote, backslash or control byte), or empty otherwise. DecodeJSON
+	// can then validate length and both quote bytes as part of one direct
+	// content comparison against the input bytes.
+	json string
 }
 
 // stringHeader mirrors the in-memory layout of a string value. It is only used
@@ -170,8 +174,11 @@ type TimeWindow struct {
 	End   int
 }
 
-// bitmask is the packed 10,080-bit week mask (one bit per week minute).
-type bitmask [158]uint64
+// bitmask is the week mask (one byte per week minute). A byte per minute keeps
+// the whole 10 KB mask in L1 and lets a query test it with a single indexed
+// load instead of a word shift plus bit test; transition tables dominate the
+// per-schedule allocation anyway.
+type bitmask [minutesPerWeek]uint8
 
 // transitionTable is the per-week-minute query table. See OpeningHours.trans
 // for the packed layout.
@@ -210,8 +217,9 @@ type OpeningHours struct {
 	// closed minutes bits 16..31 = length of the next opening run. Packing the
 	// next run length into the same word lets waitForDuration skip the second
 	// table lookup per candidate run. It is allocated only for schedules that
-	// actually have transitions; immutable once published.
-	trans *transitionTable
+	// actually have transitions; immutable once published. A single atomic load
+	// both checks readiness and yields the table for query paths.
+	trans atomic.Pointer[transitionTable]
 	// state packs the transition-table lifecycle in its high bits and the
 	// window count in its low 16 bits. A ready table has the sign bit set so
 	// hot paths test readiness with a single sign test; the remaining states
@@ -287,7 +295,7 @@ func parseSlow(expression string, cslot *atomic.Pointer[parseSlot]) *OpeningHour
 	cached, ok := internPool[expression]
 	internMu.RUnlock()
 	if ok {
-		ps := &parseSlot{expression, cached, isPlainJSON(expression)}
+		ps := makeParseSlot(expression, cached)
 		cslot.Store(ps)
 		atomic.StorePointer(&l1Cache, unsafe.Pointer(ps))
 		return cached
@@ -298,7 +306,7 @@ func parseSlow(expression string, cslot *atomic.Pointer[parseSlot]) *OpeningHour
 	internMu.Lock()
 	defer internMu.Unlock()
 	if cached, ok := internPool[expression]; ok {
-		ps := &parseSlot{expression, cached, isPlainJSON(expression)}
+		ps := makeParseSlot(expression, cached)
 		cslot.Store(ps)
 		atomic.StorePointer(&l1Cache, unsafe.Pointer(ps))
 		return cached
@@ -307,7 +315,7 @@ func parseSlow(expression string, cslot *atomic.Pointer[parseSlot]) *OpeningHour
 	oh := parseExpression(expression, trimmed, true)
 
 	internPool[expression] = oh
-	ps := &parseSlot{expression, oh, isPlainJSON(expression)}
+	ps := makeParseSlot(expression, oh)
 	cslot.Store(ps)
 	atomic.StorePointer(&l1Cache, unsafe.Pointer(ps))
 	return oh
@@ -374,7 +382,7 @@ func parseExpression(expression, trimmed string, buildTable bool) *OpeningHours 
 		if needsTransitionTable(openIntervals) {
 			tbl := new(transitionTable)
 			buildTransitionTable(tbl, openIntervals)
-			oh.trans = tbl
+			oh.trans.Store(tbl)
 			oh.state.Store(tableReadyBit | nwin)
 		} else {
 			oh.state.Store(nwin)
@@ -547,7 +555,7 @@ func buildTransitionTable(tbl *transitionTable, windows []TimeWindow) {
 	}
 }
 
-// bakeBitmask sets the mask bits for windows. dst must be zeroed beforehand.
+// bakeBitmask sets the mask entries for windows. dst must be zeroed beforehand.
 func bakeBitmask(dst *bitmask, windows []TimeWindow) {
 	bm := dst
 	for _, w := range windows {
@@ -562,20 +570,8 @@ func bakeBitmask(dst *bitmask, windows []TimeWindow) {
 		if start >= end {
 			continue
 		}
-		startWord := start >> 6
-		endWord := (end - 1) >> 6
-		startBit := start & 63
-		endBit := (end - 1) & 63
-
-		if startWord == endWord {
-			mask := ((uint64(1) << (endBit - startBit + 1)) - 1) << startBit
-			bm[startWord] |= mask
-		} else {
-			bm[startWord] |= (^uint64(0)) << startBit
-			for i := startWord + 1; i < endWord; i++ {
-				bm[i] = ^uint64(0)
-			}
-			bm[endWord] |= (^uint64(0)) >> (63 - endBit)
+		for m := start; m < end; m++ {
+			bm[m] = 1
 		}
 	}
 }
@@ -583,10 +579,18 @@ func bakeBitmask(dst *bitmask, windows []TimeWindow) {
 // isPlainJSON reports whether s contains neither a backslash nor a control
 // character, i.e. whether it would survive a JSON string round-trip verbatim.
 // It is evaluated once per unique parsed expression.
+func makeParseSlot(expression string, oh *OpeningHours) *parseSlot {
+	ps := &parseSlot{expr: expression, oh: oh}
+	if isPlainJSON(expression) {
+		ps.json = `"` + expression + `"`
+	}
+	return ps
+}
+
 func isPlainJSON(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c == '\\' || c < 0x20 {
+		if c == '"' || c == '\\' || c < 0x20 {
 			return false
 		}
 	}
@@ -653,8 +657,7 @@ func (oh *OpeningHours) Windows() []TimeWindow {
 // bitmask. The index is invariant-bounded (week minutes are always in range),
 // so the raw load avoids the array bounds check on the hottest path.
 func hasOpenMinute(bm *bitmask, wm uint) bool {
-	word := *(*uint64)(unsafe.Add(unsafe.Pointer(bm), (wm>>6)<<3))
-	return word&(uint64(1)<<(wm&63)) != 0
+	return *(*bool)(unsafe.Add(unsafe.Pointer(bm), wm))
 }
 
 // IsOpen returns true if the specified time is within opening hours.
@@ -816,18 +819,19 @@ func (oh *OpeningHours) getTimeToOpen(from time.Time) (time.Duration, bool) {
 	if oh == nil {
 		return 0, false
 	}
-	if int32(oh.state.Load()) >= 0 {
+	tbl := oh.trans.Load()
+	if tbl == nil {
 		return oh.getTimeToOpenSlow(from)
 	}
 	t, sec, nsec, ok := getWeekMinuteFast(from)
 	if !ok {
 		return oh.getTimeToOpenSlow(from)
 	}
-	e := oh.transition(t)
+	e := tableLookup(tbl, t)
 	if e&openMinuteBit != 0 {
 		return 0, true
 	}
-	return time.Duration(int64(e&minuteDeltaMask)*60-sec)*time.Second - time.Duration(nsec), true
+	return minuteDuration(int64(e&minuteDeltaMask), sec, nsec), true
 }
 
 // getTimeToOpenSlow handles lazy tables and non-fast instants. Keeping it out
@@ -869,12 +873,14 @@ func (oh *OpeningHours) GetTimeToOpenForDuration(from time.Time, duration time.D
 func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Duration) (time.Duration, bool) {
 	// Resolve the common case directly instead of paying getWait's frame and
 	// four-value return around the table walk, mirroring WhenTime.
-	if oh != nil && int32(oh.state.Load()) < 0 {
-		const weekDuration = time.Duration(minutesPerWeek) * time.Minute
-		if uint64(duration-1) < uint64(weekDuration) {
-			if t, sec, nsec, ok := getWeekMinuteFast(from); ok {
-				d, _, ok := waitForDuration(oh.trans, t, sec, nsec, duration)
-				return d, ok
+	if oh != nil {
+		if tbl := oh.trans.Load(); tbl != nil {
+			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
+			if uint64(duration-1) < uint64(weekDuration) {
+				if t, sec, nsec, ok := getWeekMinuteFast(from); ok {
+					d, _, ok := waitForDuration(tbl, t, sec, nsec, duration)
+					return d, ok
+				}
 			}
 		}
 	}
@@ -896,7 +902,8 @@ func (oh *OpeningHours) getWait(from time.Time, duration time.Duration) (d time.
 	if oh == nil {
 		return 0, 0, false, false
 	}
-	if int32(oh.state.Load()) >= 0 {
+	tbl := oh.trans.Load()
+	if tbl == nil {
 		return oh.getWaitSlow(from, duration)
 	}
 	const weekDuration = time.Duration(minutesPerWeek) * time.Minute
@@ -909,7 +916,7 @@ func (oh *OpeningHours) getWait(from time.Time, duration time.Duration) (d time.
 	if !ok {
 		return oh.getWaitSlow(from, duration)
 	}
-	d, shiftSec, ok = waitForDuration(oh.trans, t, sec, nsec, duration)
+	d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
 	return d, shiftSec, true, ok
 }
 
@@ -933,7 +940,7 @@ func (oh *OpeningHours) getWaitSlow(from time.Time, duration time.Duration) (d t
 	t, subMinute := getWeekMinuteSlow(from)
 	sec := int64(subMinute / time.Second)
 	nsec := int64(subMinute % time.Second)
-	d, shiftSec, ok = waitForDuration(oh.trans, t, sec, nsec, duration)
+	d, shiftSec, ok = waitForDuration(oh.trans.Load(), t, sec, nsec, duration)
 	return d, shiftSec, false, ok
 }
 
@@ -1006,6 +1013,16 @@ func tableLookup(tbl *transitionTable, t int) uint32 {
 	return *(*uint32)(unsafe.Add(unsafe.Pointer(tbl), uintptr(t)<<2))
 }
 
+// minuteDuration converts a wait of deltaMin whole minutes from a minute
+// boundary shifted by sec seconds and nsec nanoseconds into a Duration. The
+// common exact-minute instant skips the intermediate seconds conversion.
+func minuteDuration(deltaMin, sec, nsec int64) time.Duration {
+	if sec|nsec == 0 {
+		return time.Duration(deltaMin) * time.Minute
+	}
+	return time.Duration(deltaMin*60-sec)*time.Second - time.Duration(nsec)
+}
+
 // When returns the time `from` + wait duration when `duration` can be continuously serviced during open hours,
 // or nil if it never fits.
 func (oh *OpeningHours) When(from time.Time, duration time.Duration) *time.Time {
@@ -1023,13 +1040,35 @@ func (oh *OpeningHours) WhenTime(from time.Time, duration time.Duration) (time.T
 	var shiftSec int64
 	var fast, ok, resolved bool
 	// Resolve the common case here instead of paying getWait's frame around
-	// the table walk.
-	if oh != nil && int32(oh.state.Load()) < 0 {
-		const weekDuration = time.Duration(minutesPerWeek) * time.Minute
-		if uint64(duration-1) < uint64(weekDuration) {
-			if t, sec, nsec, fastMinute := getWeekMinuteFast(from); fastMinute {
-				d, shiftSec, ok = waitForDuration(oh.trans, t, sec, nsec, duration)
-				fast, resolved = true, true
+	// the table walk, and resolve the first table entry inline so queries
+	// answered by it never call into the transition walk.
+	if oh != nil {
+		if tbl := oh.trans.Load(); tbl != nil {
+			const weekDuration = time.Duration(minutesPerWeek) * time.Minute
+			if uint64(duration-1) < uint64(weekDuration) {
+				if t, sec, nsec, fastMinute := getWeekMinuteFast(from); fastMinute {
+					e := tableLookup(tbl, t)
+					if e&openMinuteBit != 0 {
+						rem := int64(e & minuteDeltaMask)
+						if time.Duration(rem)*time.Minute-time.Duration(sec)*time.Second-time.Duration(nsec) >= duration {
+							return from, true
+						}
+						d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
+					} else if time.Duration(e>>16)*time.Minute >= duration {
+						startDelta := int64(e & minuteDeltaMask)
+						shiftSec = startDelta*60 - sec
+						tt := (*timeRepr)(unsafe.Pointer(&from))
+						if ext := tt.ext; ext <= maxInt64Minutes {
+							tt.ext = ext + shiftSec
+							tt.wall = 0
+							return from, true
+						}
+						d = time.Duration(startDelta)*time.Minute - time.Duration(sec)*time.Second - time.Duration(nsec)
+					} else {
+						d, shiftSec, ok = waitForDuration(tbl, t, sec, nsec, duration)
+					}
+					fast, resolved = true, true
+				}
 			}
 		}
 	}
@@ -1064,16 +1103,16 @@ func (oh *OpeningHours) NextDur(t time.Time) (bool, time.Duration) {
 	if oh == nil {
 		return false, 0
 	}
-	if int32(oh.state.Load()) >= 0 {
+	tbl := oh.trans.Load()
+	if tbl == nil {
 		return oh.nextDurSlow(t)
 	}
 	min, sec, nsec, ok := getWeekMinuteFast(t)
 	if !ok {
 		return oh.nextDurSlow(t)
 	}
-	e := oh.transition(min)
-	dur := time.Duration(int64(e&minuteDeltaMask)*60-sec)*time.Second - time.Duration(nsec)
-	return e&openMinuteBit != 0, dur
+	e := tableLookup(tbl, min)
+	return e&openMinuteBit != 0, minuteDuration(int64(e&minuteDeltaMask), sec, nsec)
 }
 
 // nextDurSlow handles lazy tables and non-fast instants.
@@ -1097,17 +1136,18 @@ func (oh *OpeningHours) NextDate(t time.Time) (bool, time.Time) {
 	if oh == nil {
 		return false, t
 	}
-	if int32(oh.state.Load()) < 0 {
+	if tbl := oh.trans.Load(); tbl != nil {
 		// Common case: a non-monotonic UTC instant at or after year 1. The next
 		// state change is always on a minute boundary, so the sub-minute part
 		// cancels exactly and the result has nsec == 0; skipping the generic
 		// duration addition avoids its division by 1e9 and saturation path.
-		tt := (*timeRepr)(unsafe.Pointer(&t))
+		raw := t
+		tt := (*timeRepr)(unsafe.Pointer(&raw))
 		if (tt.loc == time.UTC || tt.loc == nil) && tt.wall&hasMonotonic == 0 {
 			if ext := tt.ext; ext >= 0 && ext <= maxInt64Minutes {
 				u := uint64(ext)
 				q := u / 60
-				e := oh.transition(int(q - (u/secondsPerWeek)*minutesPerWeek))
+				e := tableLookup(tbl, int(q-(u/secondsPerWeek)*minutesPerWeek))
 				rem := uint64(e & minuteDeltaMask)
 				// The target lies on a minute boundary: ext - (u - q*60)
 				// reduces to q*60, so the whole result is (q+rem)*60.
@@ -1189,7 +1229,7 @@ func (oh *OpeningHours) ensureLazyTable() bool {
 			if built {
 				tbl := new(transitionTable)
 				buildTransitionTable(tbl, windows)
-				oh.trans = tbl
+				oh.trans.Store(tbl)
 				oh.state.Store(tableReadyBit | nwin)
 			} else {
 				oh.state.Store(nwin)
@@ -1203,7 +1243,7 @@ func (oh *OpeningHours) ensureLazyTable() bool {
 
 // transition returns the precomputed table entry for week minute t.
 func (oh *OpeningHours) transition(t int) uint32 {
-	return tableLookup(oh.trans, t)
+	return tableLookup(oh.trans.Load(), t)
 }
 
 // MarshalJSON serializes OpeningHours as a JSON string with its expression.
@@ -1229,7 +1269,7 @@ func (oh *OpeningHours) UnmarshalJSON(data []byte) error {
 	oh.extra = p.extra
 	oh.winBuf = p.winBuf
 	oh.bm.Store(p.bm.Load())
-	oh.trans = p.trans
+	oh.trans.Store(p.trans.Load())
 	oh.state.Store(p.state.Load())
 	return nil
 }
@@ -1241,77 +1281,64 @@ func (oh *OpeningHours) UnmarshalJSON(data []byte) error {
 // JSON strings are handled by a small hand-rolled scanner instead of
 // encoding/json.
 func DecodeJSON(data []byte) (*OpeningHours, error) {
-	if n := len(data); n >= 2 && data[0] == '"' && data[n-1] == '"' {
-		inner := data[1 : n-1]
-		// If a cached expression equals the raw bytes *and* is itself known to
-		// be escape-free, then those raw bytes contain no backslash and no
-		// control character: a backslash in the bytes could not equal the
-		// escape-free expression, so unescaping is provably a no-op and the
-		// decode result is exactly that cached expression. Checking the cache
-		// first therefore skips the escape scan on the hot repeated-decode path.
-		if slot := (*parseSlot)(atomic.LoadPointer(&l1Cache)); slot.plain {
-			s := slot.expr
-			n := len(s)
-			if n == len(inner) {
-				equal := true
-				if n >= 32 && n < 64 {
-					// Compare the first 32 bytes and overlapping 8-byte windows
-					// from the end without a loop or memequal call.
-					sp := unsafe.Pointer(unsafe.StringData(s))
-					bp := unsafe.Pointer(unsafe.SliceData(inner))
-					diff := *(*uint64)(sp) ^ *(*uint64)(bp)
-					diff |= *(*uint64)(unsafe.Add(sp, 8)) ^ *(*uint64)(unsafe.Add(bp, 8))
-					diff |= *(*uint64)(unsafe.Add(sp, 16)) ^ *(*uint64)(unsafe.Add(bp, 16))
-					diff |= *(*uint64)(unsafe.Add(sp, 24)) ^ *(*uint64)(unsafe.Add(bp, 24))
-					off := n - 8
-					diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
-					if n > 40 {
-						off = n - 16
-						diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
-					}
-					if n > 48 {
-						off = n - 24
-						diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
-					}
-					if n > 56 {
-						off = n - 32
-						diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
-					}
-					equal = diff == 0
-				} else if n < 64 {
-					if n >= 8 {
-						sp := unsafe.Pointer(unsafe.StringData(s))
-						bp := unsafe.Pointer(unsafe.SliceData(inner))
-						i := 0
-						for ; i+8 <= n; i += 8 {
-							if *(*uint64)(unsafe.Add(sp, i)) != *(*uint64)(unsafe.Add(bp, i)) {
-								equal = false
-								break
-							}
-						}
-						if equal && i < n {
-							off := n - 8
-							if *(*uint64)(unsafe.Add(sp, off)) != *(*uint64)(unsafe.Add(bp, off)) {
-								equal = false
-							}
-						}
-					} else {
-						for i := 0; i < n; i++ {
-							if s[i] != inner[i] {
-								equal = false
-								break
-							}
-						}
-					}
-				} else if stringEqualsBytes(s, inner) {
-					equal = true
-				} else {
+	// A cached plain expression stores its canonical quoted JSON form, so
+	// matching that string against the raw input validates length, both quote
+	// bytes and every content byte in a single comparison, without first
+	// scanning for escapes or stripping quotes. Anything else falls through
+	// to the general decoder.
+	slot := (*parseSlot)(atomic.LoadPointer(&l1Cache))
+	n := len(slot.json)
+	if len(data) == n && n != 0 {
+		sp := unsafe.Pointer(unsafe.StringData(slot.json))
+		bp := unsafe.Pointer(unsafe.SliceData(data))
+		var equal bool
+		switch {
+		case n >= 32 && n < 64:
+			// Compare the first 32 bytes and overlapping 8-byte windows from
+			// the end without a loop or memequal call.
+			diff := *(*uint64)(sp) ^ *(*uint64)(bp)
+			diff |= *(*uint64)(unsafe.Add(sp, 8)) ^ *(*uint64)(unsafe.Add(bp, 8))
+			diff |= *(*uint64)(unsafe.Add(sp, 16)) ^ *(*uint64)(unsafe.Add(bp, 16))
+			diff |= *(*uint64)(unsafe.Add(sp, 24)) ^ *(*uint64)(unsafe.Add(bp, 24))
+			off := n - 8
+			diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
+			if n > 40 {
+				off = n - 16
+				diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
+			}
+			if n > 48 {
+				off = n - 24
+				diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
+			}
+			if n > 56 {
+				off = n - 32
+				diff |= *(*uint64)(unsafe.Add(sp, off)) ^ *(*uint64)(unsafe.Add(bp, off))
+			}
+			equal = diff == 0
+		case n >= 8:
+			i := 0
+			equal = true
+			for ; i+8 <= n; i += 8 {
+				if *(*uint64)(unsafe.Add(sp, i)) != *(*uint64)(unsafe.Add(bp, i)) {
 					equal = false
-				}
-				if equal {
-					return slot.oh, nil
+					break
 				}
 			}
+			if equal && i < n {
+				off := n - 8
+				equal = *(*uint64)(unsafe.Add(sp, off)) == *(*uint64)(unsafe.Add(bp, off))
+			}
+		default:
+			equal = true
+			for i := 0; i < n; i++ {
+				if *(*byte)(unsafe.Add(sp, i)) != *(*byte)(unsafe.Add(bp, i)) {
+					equal = false
+					break
+				}
+			}
+		}
+		if equal {
+			return slot.oh, nil
 		}
 	}
 	return decodeJSONSlow(data)
@@ -1682,12 +1709,12 @@ func getWeekMinuteNonUTC(dt time.Time) (int, time.Duration) {
 // bits 29..30 hold the non-ready lifecycle state; bit 31 marks a published
 // transition table.
 const (
-	nwinMask          = uint32(0xffff)
-	stateMask         = uint32(3) << 29
-	tableNone         = uint32(0)
-	tableLazy         = uint32(1) << 29
-	tableBuilding     = uint32(2) << 29
-	tableReadyBit     = uint32(1) << 31
+	nwinMask      = uint32(0xffff)
+	stateMask     = uint32(3) << 29
+	tableNone     = uint32(0)
+	tableLazy     = uint32(1) << 29
+	tableBuilding = uint32(2) << 29
+	tableReadyBit = uint32(1) << 31
 )
 
 // timeRange packs a start minute (bits 0..10), an end minute (bits 11..21)
