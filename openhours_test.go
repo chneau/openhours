@@ -571,19 +571,15 @@ func TestConcurrentEvaluations(t *testing.T) {
 
 const benchTarget = 500 * time.Millisecond
 
-// benchMeasure runs op(0..base-1) repeatedly until the block runs for at least
-// target, then takes one measured pass. It returns the measured duration, the
-// bytes allocated during that pass, and the total op count, so per-op numbers
-// are not dominated by clock granularity.
-func benchMeasure(base int, target time.Duration, op func(int)) (time.Duration, uint64, int) {
+// benchMeasure calibrates the number of repetitions of a block until it runs
+// for at least target, then measures repeated blocks for at least target again.
+// The runner owns its direct inner loop, so the measured region calls the API
+// directly rather than through an indirect op(i) call on every operation.
+func benchMeasure(base int, target time.Duration, run func(reps int)) (time.Duration, uint64, int) {
 	reps := 1
 	for {
 		t0 := time.Now()
-		for r := 0; r < reps; r++ {
-			for i := 0; i < base; i++ {
-				op(i)
-			}
-		}
+		run(reps)
 		el := time.Since(t0)
 		if el >= target || reps > (1<<34)/base {
 			break
@@ -600,11 +596,7 @@ func benchMeasure(base int, target time.Duration, op func(int)) (time.Duration, 
 	t0 := time.Now()
 	total := 0
 	for {
-		for r := 0; r < reps; r++ {
-			for i := 0; i < base; i++ {
-				op(i)
-			}
-		}
+		run(reps)
 		total += base * reps
 		if time.Since(t0) >= target {
 			break
@@ -613,6 +605,86 @@ func benchMeasure(base int, target time.Duration, op func(int)) (time.Duration, 
 	el := time.Since(t0)
 	runtime.ReadMemStats(&m1)
 	return el, m1.TotalAlloc - m0.TotalAlloc, total
+}
+
+func runIsOpenRolling(oh *OpeningHours, timeline []time.Time, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < len(timeline); i++ {
+			_ = oh.IsOpen(timeline[i])
+		}
+	}
+}
+
+func runIsOpenPure(oh *OpeningHours, t time.Time, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_ = oh.IsOpen(t)
+		}
+	}
+}
+
+func runTimeToOpen(oh *OpeningHours, timeline []time.Time, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_, _ = oh.TimeToOpen(timeline[i%168])
+		}
+	}
+}
+
+func runTimeToOpenForDuration(oh *OpeningHours, timeline []time.Time, fourHours time.Duration, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_, _ = oh.TimeToOpenForDuration(timeline[i%168], fourHours)
+		}
+	}
+}
+
+func runWhenTime(oh *OpeningHours, timeline []time.Time, fourHours time.Duration, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_, _ = oh.WhenTime(timeline[i%168], fourHours)
+		}
+	}
+}
+
+func runNextDur(oh *OpeningHours, timeline []time.Time, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_, _ = oh.NextDur(timeline[i%168])
+		}
+	}
+}
+
+func runNextDate(oh *OpeningHours, timeline []time.Time, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_, _ = oh.NextDate(timeline[i%168])
+		}
+	}
+}
+
+func runParseCached(expr string, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_ = Parse(expr)
+		}
+	}
+}
+
+func runDecodeJSON(data []byte, base, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < base; i++ {
+			_, _ = DecodeJSON(data)
+		}
+	}
+}
+
+func runStressParse(pool []string, reps int) {
+	for r := 0; r < reps; r++ {
+		for i := 0; i < len(pool); i++ {
+			_ = ParseUncached(pool[i])
+		}
+	}
 }
 
 func TestRunCSBenchmarkComparison(t *testing.T) {
@@ -635,15 +707,15 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 	for i := 0; i < rollingCount; i++ {
 		timeline[i] = start.Add(time.Duration(i) * time.Minute)
 	}
-	dur1, bytes1, total1 := benchMeasure(rollingCount, benchTarget, func(i int) {
-		_ = oh.IsOpen(timeline[i])
+	dur1, bytes1, total1 := benchMeasure(rollingCount, benchTarget, func(reps int) {
+		runIsOpenRolling(oh, timeline, reps)
 	})
 	alloc1 := float64(bytes1) / float64(total1)
 	fmt.Printf("1. IsOpen (100k rolling calls):            %4d ms (%.5f us/op, %.1f B/op)\n", dur1.Milliseconds(), float64(dur1.Nanoseconds())/float64(total1)/1000.0, alloc1)
 
 	// 2. Benchmark IsOpen (Pure 1M calls with fixed timestamp)
-	dur2, bytes2, total2 := benchMeasure(1_000_000, benchTarget, func(i int) {
-		_ = oh.IsOpen(fixedTime)
+	dur2, bytes2, total2 := benchMeasure(1_000_000, benchTarget, func(reps int) {
+		runIsOpenPure(oh, fixedTime, 1_000_000, reps)
 	})
 	alloc2 := float64(bytes2) / float64(total2)
 	fmt.Printf("2. IsOpen (1M pure calls):                 %4d ms (%.5f us/op, %.1f B/op)\n", dur2.Milliseconds(), float64(dur2.Nanoseconds())/float64(total2)/1000.0, alloc2)
@@ -658,51 +730,51 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 	queryBase := 10000
 
 	// 3. Benchmark GetTimeToOpen / TimeToOpen (10k calls)
-	dur3, bytes3, total3 := benchMeasure(queryBase, benchTarget, func(i int) {
-		_, _ = oh.TimeToOpen(hourTimeline[i%168])
+	dur3, bytes3, total3 := benchMeasure(queryBase, benchTarget, func(reps int) {
+		runTimeToOpen(oh, hourTimeline, queryBase, reps)
 	})
 	alloc3 := float64(bytes3) / float64(total3)
 	fmt.Printf("3. TimeToOpen (%dk zero-alloc calls):      %4d ms (%.5f us/op, %.1f B/op)\n", total3/1000, dur3.Milliseconds(), float64(dur3.Nanoseconds())/float64(total3)/1000.0, alloc3)
 
 	// 4. Benchmark GetTimeToOpenForDuration / TimeToOpenForDuration 4h (10k calls)
-	dur4, bytes4, total4 := benchMeasure(queryBase, benchTarget, func(i int) {
-		_, _ = oh.TimeToOpenForDuration(hourTimeline[i%168], fourHours)
+	dur4, bytes4, total4 := benchMeasure(queryBase, benchTarget, func(reps int) {
+		runTimeToOpenForDuration(oh, hourTimeline, fourHours, queryBase, reps)
 	})
 	alloc4 := float64(bytes4) / float64(total4)
 	fmt.Printf("4. TimeToOpenForDuration 4h (%dk calls):   %4d ms (%.5f us/op, %.1f B/op)\n", total4/1000, dur4.Milliseconds(), float64(dur4.Nanoseconds())/float64(total4)/1000.0, alloc4)
 
 	// 5. Benchmark When / WhenTime 4h (10k calls)
-	dur5, bytes5, total5 := benchMeasure(queryBase, benchTarget, func(i int) {
-		_, _ = oh.WhenTime(hourTimeline[i%168], fourHours)
+	dur5, bytes5, total5 := benchMeasure(queryBase, benchTarget, func(reps int) {
+		runWhenTime(oh, hourTimeline, fourHours, queryBase, reps)
 	})
 	alloc5 := float64(bytes5) / float64(total5)
 	fmt.Printf("5. WhenTime 4h (%dk calls):                %4d ms (%.5f us/op, %.1f B/op)\n", total5/1000, dur5.Milliseconds(), float64(dur5.Nanoseconds())/float64(total5)/1000.0, alloc5)
 
 	// 6. Benchmark NextDur (10k calls)
-	dur6, bytes6, total6 := benchMeasure(queryBase, benchTarget, func(i int) {
-		_, _ = oh.NextDur(hourTimeline[i%168])
+	dur6, bytes6, total6 := benchMeasure(queryBase, benchTarget, func(reps int) {
+		runNextDur(oh, hourTimeline, queryBase, reps)
 	})
 	alloc6 := float64(bytes6) / float64(total6)
 	fmt.Printf("6. NextDur (%dk calls):                    %4d ms (%.5f us/op, %.1f B/op)\n", total6/1000, dur6.Milliseconds(), float64(dur6.Nanoseconds())/float64(total6)/1000.0, alloc6)
 
 	// 7. Benchmark NextDate (10k calls)
-	dur7, bytes7, total7 := benchMeasure(queryBase, benchTarget, func(i int) {
-		_, _ = oh.NextDate(hourTimeline[i%168])
+	dur7, bytes7, total7 := benchMeasure(queryBase, benchTarget, func(reps int) {
+		runNextDate(oh, hourTimeline, queryBase, reps)
 	})
 	alloc7 := float64(bytes7) / float64(total7)
 	fmt.Printf("7. NextDate (%dk calls):                   %4d ms (%.5f us/op, %.1f B/op)\n", total7/1000, dur7.Milliseconds(), float64(dur7.Nanoseconds())/float64(total7)/1000.0, alloc7)
 
 	// 8. Benchmark Parse (Cached 1k calls)
-	dur8, bytes8, total8 := benchMeasure(10000, benchTarget, func(i int) {
-		_ = Parse(complexExpr)
+	dur8, bytes8, total8 := benchMeasure(10000, benchTarget, func(reps int) {
+		runParseCached(complexExpr, 10000, reps)
 	})
 	alloc8 := float64(bytes8) / float64(total8)
 	fmt.Printf("8. Parse Cached (%dk calls):               %4d ms (%.5f us/op, %.1f B/op)\n", total8/1000, dur8.Milliseconds(), float64(dur8.Nanoseconds())/float64(total8)/1000.0, alloc8)
 
 	// 9. Benchmark JSON Deserialization (1k calls)
 	jsonData := []byte(`"` + complexExpr + `"`)
-	dur9, bytes9, total9 := benchMeasure(10000, benchTarget, func(i int) {
-		_, _ = DecodeJSON(jsonData)
+	dur9, bytes9, total9 := benchMeasure(10000, benchTarget, func(reps int) {
+		runDecodeJSON(jsonData, 10000, reps)
 	})
 	alloc9 := float64(bytes9) / float64(total9)
 	fmt.Printf("9. JSON Deserialize (%dk calls):           %4d ms (%.5f us/op, %.1f B/op)\n", total9/1000, dur9.Milliseconds(), float64(dur9.Nanoseconds())/float64(total9)/1000.0, alloc9)
@@ -717,8 +789,8 @@ func TestRunCSBenchmarkComparison(t *testing.T) {
 		mEnd := (i / 3600) % 60
 		stressPool[i] = fmt.Sprintf("Mo-Fr %02d:%02d-%02d:%02d", hStart, mStart, hEnd, mEnd)
 	}
-	dur10, bytes10, total10 := benchMeasure(5000, benchTarget, func(i int) {
-		_ = ParseUncached(stressPool[i])
+	dur10, bytes10, total10 := benchMeasure(5000, benchTarget, func(reps int) {
+		runStressParse(stressPool, reps)
 	})
 	alloc10 := float64(bytes10) / float64(total10)
 	fmt.Printf("10. Stress Test (%d unique objects):      %4d ms (%.4f ms/obj, %.1f B/obj)\n", total10, dur10.Milliseconds(), float64(dur10.Nanoseconds())/float64(total10)/1000000.0, alloc10)
