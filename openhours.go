@@ -424,52 +424,88 @@ func ParseUncached(expression string) *OpeningHours {
 // anything outside that strict form so the regular parser handles it.
 func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	digitIdx := -1
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		if c >= '0' && c <= '9' {
-			digitIdx = i
-			break
+	n := len(trimmed)
+	if n >= 8 {
+		// Find the first digit a word at a time. Bytes are XORed with '0' so
+		// digits land in 0..9; adding 0x76 sets a byte's high bit exactly when
+		// it is not a digit (input bytes are known ASCII when the top bits are
+		// clear, so no byte addition carries into the next byte).
+		const high = uint64(0x8080808080808080)
+		const sevens = uint64(0x7676767676767676)
+		const zeros = uint64(0x3030303030303030)
+		p := unsafe.Pointer(unsafe.StringData(trimmed))
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			v := *(*uint64)(unsafe.Add(p, i))
+			if v&high != 0 {
+				break
+			}
+			x := v ^ zeros
+			dm := ^((x + sevens) | x) & high
+			if dm != 0 {
+				digitIdx = i + bits.TrailingZeros64(dm)>>3
+				break
+			}
 		}
-		// A rule separator before the first digit means this is a multi-rule
-		// expression, which the general parser must handle. The strict time
-		// format check below rejects any other ';' in the tail, so scanning for
-		// separators here avoids a separate substring search over dayPart.
-		if c == ';' {
-			return nil
+		if digitIdx < 0 {
+			for ; i < n; i++ {
+				if c := trimmed[i]; c >= '0' && c <= '9' {
+					digitIdx = i
+					break
+				}
+			}
+		}
+	} else {
+		for i := range n {
+			if c := trimmed[i]; c >= '0' && c <= '9' {
+				digitIdx = i
+				break
+			}
 		}
 	}
 	if digitIdx <= 0 {
 		return nil
 	}
 	timePart := trimmed[digitIdx:]
-	if len(timePart) != 11 || timePart[5] != '-' || timePart[2] != ':' || timePart[8] != ':' {
+	if len(timePart) != 11 {
 		return nil
 	}
-	// Parse the two fixed-width HH:MM fields directly. The length check above
-	// proves every index in bounds, so this avoids two parseTime5 calls and
-	// their per-access bounds checks.
-	sh0 := int(timePart[0]) - '0'
-	sh1 := int(timePart[1]) - '0'
-	sm0 := int(timePart[3]) - '0'
-	sm1 := int(timePart[4]) - '0'
-	eh0 := int(timePart[6]) - '0'
-	eh1 := int(timePart[7]) - '0'
-	em0 := int(timePart[9]) - '0'
-	em1 := int(timePart[10]) - '0'
-	if uint(sh0) > 9 || uint(sh1) > 9 || uint(sm0) > 9 || uint(sm1) > 9 ||
-		uint(eh0) > 9 || uint(eh1) > 9 || uint(em0) > 9 || uint(em1) > 9 {
+	// Validate and parse the fixed-width "HH:MM-HH:MM" form with two 8-byte
+	// loads. The separator bytes are masked out of the digit checks and
+	// checked in the same loads; the remaining masked bytes are (c ^ '0') for
+	// each digit, which must all be <= 9.
+	tp := unsafe.Pointer(unsafe.StringData(timePart))
+	w0 := *(*uint64)(tp)
+	w1 := *(*uint64)(unsafe.Add(tp, 3))
+	const sepMask = uint64(0x0000ff0000ff0000)
+	const sep0 = uint64(':')<<16 | uint64('-')<<40
+	const sep1 = uint64('-')<<16 | uint64(':')<<40
+	if w0&sepMask != sep0 || w1&sepMask != sep1 {
 		return nil
 	}
-	sh := sh0*10 + sh1
-	sm := sm0*10 + sm1
-	eh := eh0*10 + eh1
-	em := em0*10 + em1
+	const digitMask = uint64(0xffff00ffff00ffff)
+	const asciiZero = uint64(0x3030303030303030)
+	const highBits = uint64(0x8080808080808080)
+	const highSeven = uint64(0x7676767676767676)
+	x0 := (w0 ^ asciiZero) & digitMask
+	x1 := (w1 ^ asciiZero) & digitMask
+	if ((x0+highSeven)|x0|(x1+highSeven)|x1)&highBits != 0 {
+		return nil
+	}
+	shv := uint16(x0)
+	smv := uint16(x0 >> 24)
+	ehv := uint16(x0 >> 48)
+	emv := uint16(x1 >> 48)
+	sh := int(shv&0xff)*10 + int(shv>>8)
+	sm := int(smv&0xff)*10 + int(smv>>8)
+	eh := int(ehv&0xff)*10 + int(ehv>>8)
+	em := int(emv&0xff)*10 + int(emv>>8)
 	if sh >= 24 || sm >= 60 || eh >= 24 || em >= 60 {
 		return nil
 	}
 	s := sh*60 + sm
 	e := eh*60 + em
-	if s >= e || (s == 0 && e == 1440) {
+	if s >= e {
 		return nil
 	}
 	dayPart := trimSpaceFast(trimmed[:digitIdx])
@@ -487,21 +523,17 @@ func parseUncachedSingleRange(expression, trimmed string) *OpeningHours {
 	if dayMask == 0 {
 		return nil
 	}
-	n := bits.OnesCount8(uint8(dayMask))
-	if n > inlineWindowCap {
+	nwin := bits.OnesCount8(uint8(dayMask))
+	if nwin > inlineWindowCap {
 		return nil
 	}
 	oh := &OpeningHours{expression: expression}
-	// The popcount check above guarantees there are at most inlineWindowCap
-	// days, so advancing through winBuf directly needs no bounds checks.
-	wp := unsafe.Pointer(&oh.winBuf[0])
-	for dm := dayMask; dm != 0; dm &= dm - 1 {
-		day := bits.TrailingZeros8(uint8(dm))
-		base := day * 1440
-		*(*compactWindow)(wp) = compactWindow{uint16(base + s), uint16(base + e)}
-		wp = unsafe.Add(wp, unsafe.Sizeof(compactWindow{}))
-	}
-	oh.state.Store(tableLazy | uint32(n))
+	// Store the single day range compactly: winBuf[0] holds the minute range
+	// within a day and the state carries the day mask. Queries that need
+	// expanded week windows (or a transition table) expand it on demand, so
+	// this path writes one entry instead of looping over the open days.
+	oh.winBuf[0] = compactWindow{uint16(s), uint16(e)}
+	oh.state.Store(tableLazy | compactRangeBit | uint32(dayMask)<<dayMaskShift | uint32(nwin))
 	return oh
 }
 
@@ -620,9 +652,23 @@ func (oh *OpeningHours) windowCount() int {
 }
 
 // fillWindows returns the schedule's windows as a slice, expanding inline
-// compact windows into buf when needed. buf must have inlineWindowCap entries.
+// compact windows or a compact single day range into buf when needed. buf
+// must have inlineWindowCap entries.
 func (oh *OpeningHours) fillWindows(buf *[inlineWindowCap]TimeWindow) []TimeWindow {
-	n := int(oh.state.Load() & nwinMask)
+	st := oh.state.Load()
+	n := int(st & nwinMask)
+	if st&compactRangeBit != 0 {
+		w := oh.winBuf[0]
+		s, e := int(w.start), int(w.end)
+		dm := (st >> dayMaskShift) & dayMaskBits
+		i := 0
+		for ; dm != 0; dm &= dm - 1 {
+			base := int(bits.TrailingZeros32(dm)) * 1440
+			buf[i] = TimeWindow{Start: base + s, End: base + e}
+			i++
+		}
+		return buf[:i]
+	}
 	if oh.extra != nil {
 		return unsafe.Slice(oh.extra, n)
 	}
@@ -638,19 +684,13 @@ func (oh *OpeningHours) Windows() []TimeWindow {
 	if oh == nil {
 		return nil
 	}
-	n := int(oh.state.Load() & nwinMask)
-	if n == 0 {
+	var buf [inlineWindowCap]TimeWindow
+	wins := oh.fillWindows(&buf)
+	if len(wins) == 0 {
 		return nil
 	}
-	res := make([]TimeWindow, n)
-	if oh.extra != nil {
-		copy(res, unsafe.Slice(oh.extra, n))
-		return res
-	}
-	for i := 0; i < n; i++ {
-		w := oh.winBuf[i]
-		res[i] = TimeWindow{Start: int(w.start), End: int(w.end)}
-	}
+	res := make([]TimeWindow, len(wins))
+	copy(res, wins)
 	return res
 }
 
@@ -695,9 +735,19 @@ func (oh *OpeningHours) IsOpen(t time.Time) bool {
 //
 //go:noinline
 func (oh *OpeningHours) isOpenLazyWeekMinute(wm uint) bool {
-	n := int(oh.state.Load() & nwinMask)
+	st := oh.state.Load()
+	n := int(st & nwinMask)
 	if n == 0 {
 		return false
+	}
+	if st&compactRangeBit != 0 {
+		day := wm / 1440
+		if (st>>dayMaskShift)&dayMaskBits&(uint32(1)<<day) == 0 {
+			return false
+		}
+		min := wm - day*1440
+		w := oh.winBuf[0]
+		return min >= uint(w.start) && min < uint(w.end)
 	}
 	if oh.extra != nil {
 		for _, w := range unsafe.Slice(oh.extra, n) {
@@ -1254,6 +1304,9 @@ func (oh *OpeningHours) ensureLazyTable() bool {
 				continue
 			}
 			nwin := w & nwinMask
+			// Preserve the compact single-range descriptor bits so later
+			// fillWindows/Windows calls keep reading the right representation.
+			compact := w & (compactRangeBit | dayMaskBits<<dayMaskShift)
 			var tmp [inlineWindowCap]TimeWindow
 			windows := oh.fillWindows(&tmp)
 			bm := new(bitmask)
@@ -1264,9 +1317,9 @@ func (oh *OpeningHours) ensureLazyTable() bool {
 				tbl := new(transitionTable)
 				buildTransitionTable(tbl, windows)
 				oh.trans.Store(tbl)
-				oh.state.Store(tableReadyBit | nwin)
+				oh.state.Store(tableReadyBit | compact | nwin)
 			} else {
-				oh.state.Store(nwin)
+				oh.state.Store(compact | nwin)
 			}
 			return built
 		default: // tableBuilding: another goroutine is publishing the table.
@@ -1760,12 +1813,15 @@ func getWeekMinuteNonUTC(dt time.Time) (int, time.Duration) {
 // bits 29..30 hold the non-ready lifecycle state; bit 31 marks a published
 // transition table.
 const (
-	nwinMask      = uint32(0xffff)
-	stateMask     = uint32(3) << 29
-	tableNone     = uint32(0)
-	tableLazy     = uint32(1) << 29
-	tableBuilding = uint32(2) << 29
-	tableReadyBit = uint32(1) << 31
+	nwinMask        = uint32(0xffff)
+	dayMaskShift    = 16
+	dayMaskBits     = uint32(0x7f)
+	compactRangeBit = uint32(1) << 28
+	stateMask       = uint32(3) << 29
+	tableNone       = uint32(0)
+	tableLazy       = uint32(1) << 29
+	tableBuilding   = uint32(2) << 29
+	tableReadyBit   = uint32(1) << 31
 )
 
 // timeRange packs a start minute (bits 0..10), an end minute (bits 11..21)
@@ -1952,26 +2008,28 @@ var dayRangeMasks = [7][7]uint8{
 	{0x41, 0x43, 0x47, 0x4f, 0x5f, 0x7f, 0x40},
 }
 
+// dayPairTable maps a lowercase two-letter weekday pair, indexed by
+// (first-'a')*26 + (second-'a'), to day index+1; zero marks an invalid pair.
+var dayPairTable = func() (t [26 * 26]int8) {
+	t[('m'-'a')*26+('o'-'a')] = 1
+	t[('t'-'a')*26+('u'-'a')] = 2
+	t[('w'-'a')*26+('e'-'a')] = 3
+	t[('t'-'a')*26+('h'-'a')] = 4
+	t[('f'-'a')*26+('r'-'a')] = 5
+	t[('s'-'a')*26+('a'-'a')] = 6
+	t[('s'-'a')*26+('u'-'a')] = 7
+	return t
+}()
+
 // dayTwo maps a two-letter weekday abbreviation (any case) to its index,
 // or -1. It is the branch-light core of parseDayMask's fast paths.
 func dayTwo(s string) int {
-	switch (uint16(s[0]|0x20) << 8) | uint16(s[1]|0x20) {
-	case ('m' << 8) | 'o':
-		return 0
-	case ('t' << 8) | 'u':
-		return 1
-	case ('w' << 8) | 'e':
-		return 2
-	case ('t' << 8) | 'h':
-		return 3
-	case ('f' << 8) | 'r':
-		return 4
-	case ('s' << 8) | 'a':
-		return 5
-	case ('s' << 8) | 'u':
-		return 6
+	x0 := (s[0] | 0x20) - 'a'
+	x1 := (s[1] | 0x20) - 'a'
+	if x0 > 25 || x1 > 25 {
+		return -1
 	}
-	return -1
+	return int(dayPairTable[int(x0)*26+int(x1)]) - 1
 }
 
 func parseDayMask(dayPart string) int {
@@ -2037,13 +2095,15 @@ func parseDayMask(dayPart string) int {
 }
 
 func trimSpaceFast(s string) string {
-	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
-		s = s[1:]
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
 	}
-	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
-		s = s[:len(s)-1]
+	j := len(s)
+	for j > i && (s[j-1] == ' ' || s[j-1] == '\t') {
+		j--
 	}
-	return s
+	return s[i:j]
 }
 
 // trimSpaceUnicodeFast returns strings.TrimSpace(s). Most expression strings
