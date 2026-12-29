@@ -223,6 +223,29 @@ func TestGetTimeToOpen(t *testing.T) {
 	}
 }
 
+func TestZeroWaitResultsAreIndependent(t *testing.T) {
+	now := time.Date(2026, 5, 18, 10, 0, 0, 0, time.UTC)
+	always := Parse("24/7")
+	weekdays := Parse("Mo-Fr 09:00-17:00")
+	wait := always.GetTimeToOpen(now)
+	slot := weekdays.GetTimeToOpenForDuration(now, time.Hour)
+	if wait == nil || slot == nil || *wait != 0 || *slot != 0 {
+		t.Fatal("both schedules should be open immediately")
+	}
+
+	*wait += time.Minute
+	if *slot != 0 {
+		t.Errorf("adjusting one wait changed another schedule's wait to %v", *slot)
+	}
+	*slot += time.Hour
+	if got := always.GetTimeToOpen(now); got == nil || *got != 0 {
+		t.Error("GetTimeToOpen reused a modified result")
+	}
+	if got := weekdays.GetTimeToOpenForDuration(now, time.Hour); got == nil || *got != 0 {
+		t.Error("GetTimeToOpenForDuration reused a modified result")
+	}
+}
+
 func TestGetTimeToOpenForDuration(t *testing.T) {
 	lunchBreakExpr := "Mo-Fr 08:00-12:00, 13:00-17:00"
 	weekendExpr := "Mo-Fr 08:00-17:00; Sa 08:00-12:00"
