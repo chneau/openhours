@@ -37,7 +37,6 @@ type timeRepr struct {
 var (
 	internMu        sync.RWMutex
 	internPool      = make(map[string]*OpeningHours)
-	zeroDuration    time.Duration
 	weekdayToDayIdx = [7]int{6, 0, 1, 2, 3, 4, 5} // Sunday (0) -> 6, Monday (1) -> 0, ...
 
 	// emptyBitmask and allOpenBitmask are shared immutable masks for the two
@@ -868,9 +867,6 @@ func (oh *OpeningHours) GetTimeToOpen(from time.Time) *time.Duration {
 	if !ok {
 		return nil
 	}
-	if d == 0 {
-		return &zeroDuration
-	}
 	return &d
 }
 
@@ -927,9 +923,6 @@ func (oh *OpeningHours) GetTimeToOpenForDuration(from time.Time, duration time.D
 	d, ok := oh.getTimeToOpenForDuration(from, duration)
 	if !ok {
 		return nil
-	}
-	if d == 0 {
-		return &zeroDuration
 	}
 	return &d
 }
