@@ -1020,9 +1020,9 @@ func (oh *OpeningHours) getWaitSlow(from time.Time, duration time.Duration) (d t
 		if oh.windowCount() == 0 {
 			return 0, 0, false, false
 		}
-		// Any non-empty schedule without a table is always open; a duration
-		// of at most a week (including non-positive ones) is always serviced.
-		return 0, 0, false, duration <= weekDuration
+		// Any non-empty schedule without a table is always open: a
+		// continuous slot is available even for durations over a week.
+		return 0, 0, false, true
 	}
 	if uint64(duration-1) >= uint64(weekDuration) {
 		return 0, 0, false, duration <= 0
