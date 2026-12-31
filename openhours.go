@@ -950,7 +950,8 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 						e := tableLookup(tbl, t)
 						if e&openMinuteBit != 0 {
 							rem := int(e & minuteDeltaMask)
-							if time.Duration(rem)*time.Minute-(time.Duration(sec)*time.Second+time.Duration(nsec)) >= duration {
+							subDur := time.Duration(sec)*time.Second + time.Duration(nsec)
+							if time.Duration(rem)*time.Minute-subDur >= duration {
 								return 0, true
 							}
 							// The current run is too short; check the run that
@@ -962,7 +963,7 @@ func (oh *OpeningHours) TimeToOpenForDuration(from time.Time, duration time.Dura
 							e2 := tableLookup(tbl, cur)
 							if time.Duration(e2>>16)*time.Minute >= duration {
 								waitMin := rem + int(e2&minuteDeltaMask)
-								return minuteDuration(int64(waitMin), sec, nsec), true
+								return time.Duration(int64(waitMin))*time.Minute - subDur, true
 							}
 						} else if time.Duration(e>>16)*time.Minute >= duration {
 							return minuteDuration(int64(e&minuteDeltaMask), sec, nsec), true
@@ -1107,6 +1108,9 @@ func tableLookup(tbl *transitionTable, t int) uint32 {
 // boundary shifted by sec seconds and nsec nanoseconds into a Duration. The
 // common exact-minute instant skips the intermediate seconds conversion.
 func minuteDuration(deltaMin, sec, nsec int64) time.Duration {
+	if sec|nsec == 0 {
+		return time.Duration(deltaMin) * time.Minute
+	}
 	// Scale the minute delta and the sub-minute remainder independently so
 	// the two constant multiplies can issue in parallel (and the remainder
 	// no longer sits on the table-load-to-result dependency chain).
