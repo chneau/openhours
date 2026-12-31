@@ -1554,6 +1554,9 @@ func decodeEscaped(data []byte) (string, error) {
 		c := data[i]
 		switch {
 		case c == '"':
+			if i != n-1 {
+				return "", errNotJSONString
+			}
 			return string(buf), nil
 		case c == '\\':
 			if i+1 >= n {

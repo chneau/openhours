@@ -990,6 +990,7 @@ func TestDecodeExpression(t *testing.T) {
 		{"not a string (number)", `123`, "", true},
 		{"unterminated", `"abc`, "", true},
 		{"trailing garbage", `"abc"x`, "", true},
+		{"trailing garbage after escape", `"a\nb"x`, "", true},
 		{"bad escape", `"a\xb"`, "", true},
 		{"bad unicode", `"a\uZZZZ"`, "", true},
 		{"lone surrogate", `"\ud800"`, "", true},
